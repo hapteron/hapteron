@@ -1,0 +1,21 @@
+[package]
+name = "hapteron-cli"
+description = "Keys, proofs, a key server and measurements for hapteron, on the command line."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hapteron.workspace = true
+hapteron-awslc = { path = "../awslc" }
+hapteron-engine = { path = "../engine" }
+hapteron-rustcrypto = { path = "../rustcrypto" }
+
+[[bin]]
+name = "hapteron"
+path = "src/bin/hapteron.rs"
+
+[[bin]]
+name = "hapterond"
+path = "src/bin/hapterond.rs"

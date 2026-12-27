@@ -1,0 +1,22 @@
+[package]
+name = "hapteron-ffi"
+description = "hapteron for C, and for every language that can call C or run WebAssembly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "hapteron_c"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["awslc"]
+# The algorithms of AWS-LC, which are faster. Without them, everything is Rust and can become WebAssembly.
+awslc = ["dep:hapteron-awslc"]
+
+[dependencies]
+hapteron.workspace = true
+hapteron-awslc = { path = "../awslc", optional = true }
+hapteron-engine = { path = "../engine" }
+hapteron-rustcrypto = { path = "../rustcrypto" }

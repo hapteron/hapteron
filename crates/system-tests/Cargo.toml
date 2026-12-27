@@ -1,0 +1,17 @@
+[package]
+name = "hapteron-system-tests"
+description = "Tests across all packages."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+hapteron.workspace = true
+hapteron-awslc = { path = "../awslc" }
+hapteron-engine = { path = "../engine" }
+hapteron-rustcrypto = { path = "../rustcrypto" }
+
+[dev-dependencies]
+sha2 = "0.11"

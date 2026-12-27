@@ -1,0 +1,12 @@
+target/
+node_modules/
+__pycache__/
+._*
+.DS_Store
+# made by bindings/build.sh
+bindings/lib/
+bindings/go/lib/
+bindings/typescript/src/hapteron.wasm
+bindings/typescript/dist/
+# made by lake
+lean/.lake/

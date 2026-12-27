@@ -1,0 +1,13 @@
+[package]
+name = "hapteron-samples"
+description = "hapteron over TCP, over UDP with losses, and in a file."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+hapteron.workspace = true
+hapteron-awslc = { path = "../awslc" }
+hapteron-engine = { path = "../engine" }

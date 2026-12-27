@@ -1,0 +1,17 @@
+name = "hapteron"
+version = "1.0.0"
+defaultTargets = ["Hapteron", "Audit", "judge"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "Hapteron"
+
+[[lean_lib]]
+name = "Audit"
+
+[[lean_exe]]
+name = "judge"
+root = "Judge"

@@ -1,0 +1,23 @@
+{
+  "name": "hapteron",
+  "version": "0.1.0",
+  "description": "Proves who said something, with few post-quantum signatures. For browsers, Node, Deno and Bun.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./dist/hapteron.d.ts", "default": "./dist/hapteron.js" },
+    "./remote": { "types": "./dist/remote.d.ts", "default": "./dist/remote.js" },
+    "./hapteron.wasm": "./dist/hapteron.wasm"
+  },
+  "files": ["dist"],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && cp src/hapteron.wasm dist/",
+    "check": "tsc",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": ">=5.9"
+  }
+}

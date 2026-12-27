@@ -1,0 +1,13 @@
+[package]
+name = "hapteron"
+description = "Did this authority authorise these bytes? Authentication with any algorithm, over any transport."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+sha2 = "0.11"

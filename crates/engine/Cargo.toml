@@ -1,0 +1,10 @@
+[package]
+name = "hapteron-engine"
+description = "Threads, batches, caches, counters and remote keys around hapteron."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hapteron.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "hapteron-awslc"
+description = "Algorithms for hapteron from AWS-LC."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hapteron.workspace = true
+aws-lc-rs = "1.20"
