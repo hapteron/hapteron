@@ -48,10 +48,11 @@ abstract class Handle implements AutoCloseable {
         return p;
     }
 
-    /** The library takes it over. */
+    /** The library takes it over. Only one thread gets it. */
     final MemorySegment give() {
-        pointer();
-        return owned.take();
+        MemorySegment p = owned.take();
+        if (p.address() == 0) throw new IllegalStateException("this was closed or used up");
+        return p;
     }
 
     /** Release it now. Nobody may be using it at this moment. */

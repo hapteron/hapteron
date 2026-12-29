@@ -1,7 +1,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use crate::{
-    Agreement, Cut, Digest, Domain, Id, Kind, Modules, Refusal, Seal, Secret, Signer, Statement, World,
+    Agreement, Cut, Digest, Domain, Id, Kind, Refusal, Seal, Secret, Signer, Statement, World,
     bytes::put_sized,
     frame::{self, HEAD, Type},
     module::Shared,
@@ -30,16 +30,16 @@ impl Invitation {
     /// Each offer names a seal and an agreement, the best one first. Without offers there will be no key.
     ///
     /// `me` proves who the reader is. A source refuses to encrypt for somebody that it does not know. `nonce` has to be
-    /// random.
+    /// random. Let the invitation count for some minutes more than it needs, because the clock of the source may be
+    /// ahead.
     pub fn new(
-        domain: &Domain,
-        modules: &Modules,
+        world: &World<'_>,
         me: Option<&dyn Signer>,
         until: u64,
         nonce: [u8; 32],
         offers: &[(Id<'_>, Id<'_>)],
     ) -> Result<Self, Refusal> {
-        let i = Self::unsigned(domain, modules, me.map_or(&[], |s| s.authority()), until, nonce, offers)?;
+        let i = Self::unsigned(world, me.map_or(&[], |s| s.authority()), until, nonce, offers)?;
         let proof = me.map(|me| me.prove(&i.statement())).transpose()?;
         i.signed(proof.as_deref().unwrap_or_default())
     }
@@ -47,13 +47,16 @@ impl Invitation {
     /// The same for a reader whose key is somewhere else. `me` is its authority, or empty. Then the
     /// [`statement`](Invitation::statement) has to be signed, and the proof is added with [`signed`](Invitation::signed).
     pub fn unsigned(
-        domain: &Domain,
-        modules: &Modules,
+        world: &World<'_>,
         me: &[u8],
         until: u64,
         nonce: [u8; 32],
         offers: &[(Id<'_>, Id<'_>)],
     ) -> Result<Self, Refusal> {
+        if until < world.now {
+            return Err(Refusal::NotNow); // it would never count
+        }
+        let modules = world.modules;
         let mut content = nonce.to_vec();
         content.extend_from_slice(&until.to_be_bytes());
         put_sized(&mut content, me)?;
@@ -69,7 +72,7 @@ impl Invitation {
             put_sized(&mut content, &share)?;
             kept.push(Offer { names, seal, agreement, private });
         }
-        let digest = domain.statement(Kind::Invite, &content).digest;
+        let digest = world.domain.statement(Kind::Invite, &content).digest;
         Ok(Invitation { content, digest, frame: Vec::new(), offers: kept })
     }
 

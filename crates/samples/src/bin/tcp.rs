@@ -28,7 +28,7 @@ fn serve(listener: &TcpListener, author: &dyn Signer) -> Result<(), Box<dyn Erro
     let answer = asked.accept(&place.world())?; // here a server looks whether `asked.reader` is welcome
     // The tags prove everything to this reader, so there is no need for checkpoints.
     let terms = Terms { window: 0, ..Terms::until(clock() + 3600, hapteron_awslc::random()) };
-    let (mut source, first) = Source::open(&place.domain, author, &terms, Some(answer))?;
+    let (mut source, first) = Source::open(&place.world(), author, &terms, Some(answer))?;
     to.write_all(&first)?;
 
     let mut frame = vec![0; MESSAGE.len() + source.overhead()];
@@ -45,8 +45,7 @@ fn read(address: &str, author: &[u8]) -> Result<u64, Box<dyn Error>> {
     let (place, me) = (place("sample"), new_key(ED25519));
     let mut stream = TcpStream::connect(address)?;
     let offers = [(Id::Number(AES_256_GCM), Id::Number(X_WING))];
-    let nonce = hapteron_awslc::random();
-    let invitation = Invitation::new(&place.domain, &place.modules, Some(&me), clock() + 60, nonce, &offers)?;
+    let invitation = Invitation::new(&place.world(), Some(&me), clock() + 60, hapteron_awslc::random(), &offers)?;
     stream.write_all(invitation.frame())?;
 
     let (mut from, mut frame) = (BufReader::with_capacity(1 << 16, stream), Vec::new());

@@ -20,13 +20,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The first two frames are longer than a packet on most networks (5 to 6 KB with ML-DSA-65 and X-Wing), but fit into
     // a datagram. A program for real networks sends them over TCP, or in pieces, and again if there is no answer.
     let offers = [(Id::Number(HMAC_SHA_256_128), Id::Number(X_WING))];
-    let nonce = hapteron_awslc::random();
-    let invitation = Invitation::new(&place.domain, &place.modules, Some(&me), clock() + 60, nonce, &offers)?;
+    let invitation = Invitation::new(&place.world(), Some(&me), clock() + 60, hapteron_awslc::random(), &offers)?;
     b.send(invitation.frame())?;
     let n = a.recv(&mut buffer)?;
     let answer = Asked::read(&place.domain, &buffer[..n])?.accept(&place.world())?;
     let terms = Terms { order: Order::Any, window: 0, ..Terms::until(clock() + 3600, hapteron_awslc::random()) };
-    let (mut source, first) = Source::open(&place.domain, &author, &terms, Some(answer))?;
+    let (mut source, first) = Source::open(&place.world(), &author, &terms, Some(answer))?;
     println!("the reader asks with {n} bytes, the source answers with {}", first.len());
     a.send(&first)?;
     let n = b.recv(&mut buffer)?;

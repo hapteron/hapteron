@@ -9,7 +9,7 @@
  *
  * The library is WebAssembly, so the same file works in browsers, Node, Deno and Bun. It has no access to files: grants and
  * revocations are remembered until the page or the program ends. Keep what `Place.record` and `Place.revoke` were given, and
- * give it to them again after a start.
+ * give it to them again after every start.
  *
  * What the library keeps is released when JavaScript has no use for it any more. `free` does it earlier.
  */
@@ -29,12 +29,17 @@ export const Kind = {
 
 /** Why something was refused. The numbers never change. */
 export const Reason = {
-  MALFORMED: 1, TOO_LONG: 2, TOO_DEEP: 3, UNKNOWN_MODULE: 4, WRONG_FORM: 5, BAD_SIGNATURE: 10, NOT_ALLOWED: 12,
+  MALFORMED: 1, TOO_LONG: 2, TOO_DEEP: 3, UNKNOWN_MODULE: 4, WRONG_FORM: 5, BAD_KEY: 6, BAD_SIGNATURE: 10, NOT_ALLOWED: 12,
   TOO_FEW: 13, NOT_IN_LIST: 14, UNKNOWN_AUTHORITY: 15, NOT_DIRECT: 20, NOT_NOW: 21, REVOKED: 22, NOT_RECORDED: 23,
   OTHER_AUTHOR: 30, OTHER_READER: 31, OTHER_INVITATION: 32, OLD_EPOCH: 33, OTHER_STREAM: 34, NO_KEY: 35,
-  ANONYMOUS: 36, WINDOW_TOO_LARGE: 37, BAD_TAG: 40, OUT_OF_ORDER: 41, REPEATED: 42, ENDED: 43, OTHER_HISTORY: 44,
-  NO_CHECKPOINT: 45, CHECKPOINT_DUE: 46, NOTHING_NEW: 47, NOT_SIGNED: 50, NO_SPACE: 51, BUSY: 52, GONE: 53,
-  UNEXPECTED: 1000, FILE: 1001, ARGUMENT: 1002,
+  ANONYMOUS: 36, WINDOW_TOO_LARGE: 37, NOT_THIS_KIND: 38, NEW_EPOCH: 39, BAD_TAG: 40, OUT_OF_ORDER: 41, REPEATED: 42,
+  ENDED: 43, OTHER_HISTORY: 44, NO_CHECKPOINT: 45, CHECKPOINT_DUE: 46, NOTHING_NEW: 47, TOO_LATE: 48, NOT_SIGNED: 50,
+  NO_SPACE: 51, BUSY: 52, GONE: 53, OTHER_PLACE: 54, OTHER_KEY: 55, UNEXPECTED: 1000, FILE: 1001, ARGUMENT: 1002,
+} as const;
+
+/** What a frame is. See `readHeader`. */
+export const FrameType = {
+  INVITATION: 1, OPENING: 2, MESSAGE: 3, CHECKPOINT: 4, EVIDENCE: 5, GRANT: 6, REVOCATION: 7,
 } as const;
 
 /** What a frame brought. */
@@ -68,19 +73,22 @@ export class Refused extends Error {
 // ---- The library ----
 
 /** What the library keeps for others. */
-type What = "place" | "key" | "invitation" | "answer" | "draft" | "source" | "reader";
+type What = "place" | "digester" | "key" | "invitation" | "answer" | "draft" | "source" | "reader";
 
 /** The functions of hapteron.h. */
 type Name =
   | `hpt_${What}_free`
   | `hpt_${What}_new`
-  | `hpt_${"allocate" | "release" | "reason" | "version" | "keygen" | "place_set_time" | "place_without" | "verify" | "digest"}`
-  | "hpt_place_with_signature"
-  | `hpt_${"list" | "list_proofs" | "key_authority" | "key_prove" | "authority" | "proof" | "id" | "threshold"}`
-  | `hpt_${"threshold_proof" | "limited" | "limited_proof" | "grant" | "granted_proof" | "record" | "revoke"}`
-  | `hpt_${"revoke_all_content" | "revoke_all" | "invitation_frame" | "accept" | "check_evidence"}`
-  | `hpt_source_${"overhead" | "room" | "data" | "add" | "cut" | "checkpoint" | "put_back" | "next" | "end"}`
-  | `hpt_reader_${"about" | "take" | "settle" | "proven" | "evidence"}`;
+  | `hpt_${"allocate" | "release" | "reason" | "version" | "frame" | "verify" | "digest" | "verify_digest"}`
+  | `hpt_place_${"time" | "set_time" | "without" | "with_signature"}`
+  | `hpt_digester_${"add" | "finish"}`
+  | `hpt_${"list" | "list_proofs" | "keygen" | "key_read" | "key_authority" | "key_prove" | "key_prove_digest"}`
+  | `hpt_${"authority" | "proof" | "id" | "threshold" | "threshold_proof" | "limited" | "limited_proof"}`
+  | `hpt_${"grant" | "signed" | "grant_read" | "check_grant" | "granted_proof" | "record"}`
+  | `hpt_${"revocation" | "revocation_of_all" | "revocation_author" | "revoke"}`
+  | `hpt_${"invitation_frame" | "accept" | "check_evidence"}`
+  | `hpt_source_${"about" | "overhead" | "room" | "data" | "add" | "cut" | "checkpoint" | "put_back" | "next" | "end"}`
+  | `hpt_reader_${"about" | "take" | "settle" | "proven" | "ended" | "evidence"}`;
 type Result = number | bigint | undefined;
 type Library = Record<Name, (...args: (number | bigint)[]) => Result>;
 
@@ -102,7 +110,7 @@ function lib(): Library {
   return loaded;
 }
 
-const VERSION = 1;
+const VERSION = 2;
 const NOT_SUPPORTED = 52;
 /** Arguments and results are copied through this memory of the library, if they are not too large. */
 const SCRATCH = 1 << 16;
@@ -211,6 +219,7 @@ class Arguments {
       return at;
     }
     const pointer = lib().hpt_allocate(length) as number;
+    if (!pointer) throw new RangeError(`${length} bytes do not fit into the memory of the library. See Digester`);
     (this.#large ??= []).push([pointer, length]);
     lib();
     return pointer;
@@ -306,6 +315,12 @@ function result(run: (a: Arguments, out: number) => Result): Bytes {
   return call((a) => run(a, (out = a.structure(8))), () => take(out));
 }
 
+/** One call that results in a frame that nobody has signed yet, and what has to be signed for it. */
+function unsigned(run: (a: Arguments, frame: number, content: number) => Result): [Bytes, Bytes] {
+  let out = 0;
+  return call((a) => run(a, (out = a.structure(16)), out + 8), () => [take(out), take(out + 8)]);
+}
+
 /** One call that makes something for the library to keep. */
 function made(run: (a: Arguments, out: number) => Result): number {
   let out = 0;
@@ -350,11 +365,88 @@ class Handle {
   }
 }
 
-function seconds(time: Date | undefined): bigint {
-  return BigInt(Math.floor((time?.getTime() ?? 0) / 1000));
+// ---- Numbers ----
+
+/** WebAssembly would cut a number that does not fit, and make a large one out of -1. */
+function whole(n: number, least: number, most: number): number {
+  if (!Number.isInteger(n) || n < least || n > most) throw new RangeError(`${n} is not a whole number from ${least} to ${most}`);
+  return n;
+}
+
+const u8 = (n: number) => whole(n, 0, 0xff);
+const u32 = (n: number) => whole(n, 0, 0xffff_ffff);
+const i32 = (n: number) => whole(n, -0x8000_0000, 0x7fff_ffff);
+
+function seconds(time: Date, least = 0): bigint {
+  const s = Math.floor(time.getTime() / 1000);
+  if (!(s >= least)) throw new RangeError(`${time} is not a time since 1970`);
+  return BigInt(s);
+}
+
+/** The last second that a `Date` can have. Other languages can say later ones. */
+const LAST = 8_640_000_000_000n;
+
+/** The time at this place in the memory. */
+function date(at: number): Date {
+  const s = numbers.getBigUint64(at, true);
+  return new Date(Number(s < LAST ? s : LAST) * 1000);
+}
+
+/** Authorities one after another, each with its length in three bytes in front. */
+function split(joined: Bytes): Bytes[] {
+  const parts = [];
+  for (let at = 0; at < joined.length; ) {
+    const length = (joined[at]! << 16) | (joined[at + 1]! << 8) | joined[at + 2]!;
+    parts.push(joined.slice(at + 3, (at += 3 + length)));
+  }
+  return parts;
+}
+
+// ---- Frames ----
+
+/** What a frame is. */
+export interface Header {
+  /** Of the whole frame, in bytes. */
+  length: number;
+  /** One of `FrameType`. Only messages and checkpoints have the rest. */
+  type: number;
+  /** The sender says that nothing follows. */
+  last: boolean;
+  /** The first bytes of `Reader.stream`. */
+  stream: Bytes;
+  /** Of the message, or of the first message that the checkpoint covers. */
+  position: bigint;
+}
+
+/**
+ * What the next frame is, or `undefined` if fewer than 8 bytes of it are there. `data` may end before the frame does, or go on
+ * after it: `length` says how to take the frame out of what arrives over a connection. `stream` and `position` need the first
+ * 24 bytes. This checks nothing.
+ */
+export function readHeader(data: Uint8Array): Header | undefined {
+  let h = 0;
+  const begin = data.subarray(0, 24);
+  return call(
+    (a) => lib().hpt_frame(a.view(begin), (h = a.structure(24))),
+    () => {
+      const length = numbers.getUint32(h, true), type = numbers.getUint16(h + 4, true);
+      if (!length) return undefined;
+      const more = begin.length === 24 && (type === FrameType.MESSAGE || type === FrameType.CHECKPOINT);
+      const stream = more ? bytes.slice(h + 7, h + 15) : new Uint8Array();
+      return { length, type, last: numbers.getUint8(h + 6) === 1, stream, position: numbers.getBigUint64(h + 16, true) };
+    },
+  );
 }
 
 // ---- Where statements count ----
+
+/** Who signed. */
+export interface Signers {
+  /** The authorities of the keys. With a grant, these are the keys of the grantee. */
+  keys: Bytes[];
+  /** The last second in which all grants in the proof count. Missing if there are none. */
+  until: Date | undefined;
+}
 
 /** What evidence proves: the message has this position in this stream. */
 export interface Shown {
@@ -362,6 +454,9 @@ export interface Shown {
   stream: Bytes;
   label: Bytes;
 }
+
+/** What the library says instead of a time if a proof contains no grants. */
+const NO_GRANTS = (1n << 64n) - 1n;
 
 /** Is this signature of the digest right? Only `true` counts as a yes, so this cannot be an async function. */
 export type SignatureCheck = (publicKey: Bytes, digest: Bytes, signature: Bytes) => boolean;
@@ -383,17 +478,23 @@ const BRIDGE = Uint8Array.of(
  */
 export class Place extends Handle {
   constructor(domain: Data, hash: number = Algorithm.SHA_256) {
-    super("place", made((a, out) => lib().hpt_place_new(a.view(domain), hash, 0, out)));
+    super("place", made((a, out) => lib().hpt_place_new(a.view(domain), i32(hash), 0, out)));
+  }
+
+  /** The time that the place uses: that of the clock, unless another one was set. */
+  get time(): Date {
+    return new Date(Number(lib().hpt_place_time(this.pointer)) * 1000);
   }
 
   /** Use this time instead of the clock. Without an argument, go back to the clock. */
   setTime(now?: Date): void {
-    lib().hpt_place_set_time(this.pointer, seconds(now));
+    const time = now ? seconds(now, 1) : 0n; // for the library, 0 is the clock
+    call(() => lib().hpt_place_set_time(this.pointer, time), done);
   }
 
   /** This algorithm does not count here any more. Call this before the place is used for anything else. */
   without(algorithm: number): this {
-    call(() => lib().hpt_place_without(this.pointer, algorithm), done);
+    call(() => lib().hpt_place_without(this.pointer, i32(algorithm)), done);
     return this;
   }
 
@@ -415,7 +516,7 @@ export class Place extends Handle {
     };
     const { exports } = new WebAssembly.Instance(new WebAssembly.Module(BRIDGE), { e: { f: ask } });
     const slot = table.grow(1, exports["f"]);
-    call(() => lib().hpt_place_with_signature(this.pointer, algorithm, slot, 0, 0), done);
+    call(() => lib().hpt_place_with_signature(this.pointer, i32(algorithm), slot, 0, 0), done);
     return this;
   }
 
@@ -424,14 +525,29 @@ export class Place extends Handle {
     return result((a, out) => lib().hpt_id(this.pointer, a.view(authority), out));
   }
 
-  /** What the signature of a key covers. */
+  /** What the signature of a key covers. For a content that arrives in pieces, see `Digester`. */
   digest(kind: number, content: Data): Bytes {
-    return result((a, out) => lib().hpt_digest(this.pointer, kind, a.view(content), out));
+    return result((a, out) => lib().hpt_digest(this.pointer, u8(kind), a.view(content), out));
   }
 
   /** Throws `Refused` unless this authority authorised this content. */
   verify(authority: Uint8Array, kind: number, content: Data, proof: Uint8Array): void {
-    call((a) => lib().hpt_verify(this.pointer, a.view(authority), kind, a.view(content), a.view(proof)), done);
+    call((a) => lib().hpt_verify(this.pointer, a.view(authority), u8(kind), a.view(content), a.view(proof)), done);
+  }
+
+  /** The same for a `digest` of a content, and who signed. */
+  verifyDigest(authority: Uint8Array, digest: Uint8Array, proof: Uint8Array): Signers {
+    let out = 0;
+    return call(
+      (a) => {
+        const [who, what, shown] = [a.view(authority), a.view(digest), a.view(proof)];
+        return lib().hpt_verify_digest(this.pointer, who, what, shown, (out = a.structure(16)), out + 8);
+      },
+      () => {
+        const until = numbers.getBigUint64(out + 8, true) === NO_GRANTS ? undefined : date(out + 8);
+        return { keys: split(take(out)), until };
+      },
+    );
   }
 
   /** Throws `Refused` unless this was a message of a stream of this author. */
@@ -447,22 +563,44 @@ export class Place extends Handle {
     );
   }
 
-  /** Remember a grant, so that proofs need not show it any more. */
-  record(g: Grant): void {
-    call((a) => {
-      const [grantor, grantee, evidence] = [a.view(g.grantor), a.view(g.grantee), a.view(g.evidence)];
-      return lib().hpt_record(this.pointer, grantor, grantee, seconds(g.since), seconds(g.until), evidence);
-    }, done);
+  /** Throws `Refused` unless this grant counts now. */
+  checkGrant(grant: Uint8Array): void {
+    call((a) => lib().hpt_check_grant(this.pointer, a.view(grant)), done);
   }
 
-  /** End a grant or a stream for good. See `revocation`. */
-  revoke(author: Uint8Array, kind: number, content: Uint8Array, evidence: Uint8Array): void {
-    call((a) => lib().hpt_revoke(this.pointer, a.view(author), kind, a.view(content), a.view(evidence)), done);
+  /**
+   * Check a grant, and remember it until it ends, so that proofs need not contain it. Anybody can make grants, so look at the
+   * grantor first if this one comes from a stranger.
+   */
+  record(grant: Uint8Array): void {
+    call((a) => lib().hpt_record(this.pointer, a.view(grant)), done);
   }
 
-  /** End everything that this author signed so far. See `revocationOfAll`. */
-  revokeAll(author: Uint8Array, evidence: Uint8Array): void {
-    call((a) => lib().hpt_revoke_all(this.pointer, a.view(author), a.view(evidence)), done);
+  /**
+   * Check a revocation, and remember it until the page or the program ends. It counts only where this was called, so every place
+   * needs it, and needs it again after every start. It does no harm if it arrives twice or late. See `revocation` and
+   * `revocationOfAll`.
+   *
+   * Anybody can revoke what they signed themselves, so look at the `revocationAuthor` first if this one comes from a stranger.
+   */
+  revoke(revocation: Uint8Array): void {
+    call((a) => lib().hpt_revoke(this.pointer, a.view(revocation)), done);
+  }
+}
+
+/** `Place.digest` for a content that arrives in pieces, for example from a large file: `add` each of them, then `finish`. */
+export class Digester extends Handle {
+  constructor(place: Place, kind: number) {
+    super("digester", made((_, out) => lib().hpt_digester_new(place.pointer, u8(kind), out)));
+  }
+
+  add(piece: Data): void {
+    call((a) => lib().hpt_digester_add(this.pointer, a.view(piece)), done);
+  }
+
+  /** The digest. */
+  finish(): Bytes {
+    return result((_, out) => lib().hpt_digester_finish(this.give(), out));
   }
 }
 
@@ -484,14 +622,25 @@ export class Key extends Handle implements Signer {
   readonly authority: Bytes;
 
   /** With a private key from `Key.newPrivate`. */
-  constructor(algorithm: number, privateKey: Uint8Array) {
-    super("key", made((a, out) => lib().hpt_key_new(algorithm, a.view(privateKey), out)));
+  constructor(algorithm: number, privateKey: Uint8Array);
+  /** @internal */
+  constructor(algorithm: undefined, file: Data);
+  constructor(algorithm: number | undefined, secret: Data) {
+    super("key", made((a, out) => {
+      if (algorithm === undefined) return lib().hpt_key_read(a.view(secret), out);
+      return lib().hpt_key_new(i32(algorithm), a.view(secret), out);
+    }));
     this.authority = result((_, out) => lib().hpt_key_authority(this.pointer, out));
   }
 
   /** A new private key, to keep in a safe place. */
   static newPrivate(algorithm: number): Bytes {
-    return result((_, out) => lib().hpt_keygen(algorithm, out));
+    return result((_, out) => lib().hpt_keygen(i32(algorithm), out));
+  }
+
+  /** The key in a file that `hapteron keygen` made. The library cannot open files, so this needs the content. */
+  static read(content: Data): Key {
+    return new Key(undefined, content);
   }
 
   /** A new key that is gone when the page or the program ends. */
@@ -500,13 +649,18 @@ export class Key extends Handle implements Signer {
   }
 
   prove(place: Place, kind: number, content: Data): Bytes {
-    return result((a, out) => lib().hpt_key_prove(place.pointer, this.pointer, kind, a.view(content), out));
+    return result((a, out) => lib().hpt_key_prove(place.pointer, this.pointer, u8(kind), a.view(content), out));
+  }
+
+  /** The same for the `digest` of a content. */
+  proveDigest(digest: Uint8Array): Bytes {
+    return result((a, out) => lib().hpt_key_prove_digest(this.pointer, a.view(digest), out));
   }
 }
 
 /** The authority of a key that something else keeps. */
 export function authorityOf(algorithm: number, publicKey: Uint8Array): Bytes {
-  return result((a, out) => lib().hpt_authority(algorithm, a.view(publicKey), out));
+  return result((a, out) => lib().hpt_authority(i32(algorithm), a.view(publicKey), out));
 }
 
 /** The proof that a signature of `Place.digest` makes. */
@@ -516,7 +670,7 @@ export function proofOf(signature: Uint8Array): Bytes {
 
 /** The authority of at least `need` of these authorities. */
 export function threshold(need: number, members: readonly Uint8Array[]): Bytes {
-  return result((a, out) => lib().hpt_threshold(need, a.views(members), members.length, out));
+  return result((a, out) => lib().hpt_threshold(u32(need), a.views(members), members.length, out));
 }
 
 /** At least `need` of these together. A member is a signer, or just the authority of one that does not take part. */
@@ -543,7 +697,7 @@ export class Limited implements Signer {
 
   constructor(place: Place, kind: number, signer: Signer) {
     this.#signer = signer;
-    this.authority = result((a, out) => lib().hpt_limited(place.pointer, kind, a.view(signer.authority), out));
+    this.authority = result((a, out) => lib().hpt_limited(place.pointer, u8(kind), a.view(signer.authority), out));
   }
 
   async prove(place: Place, kind: number, content: Data): Promise<Bytes> {
@@ -552,63 +706,109 @@ export class Limited implements Signer {
   }
 }
 
-/** The grantor gave its word to the grantee, from one second to another, both included. */
-export interface Grant {
-  grantor: Uint8Array;
-  grantee: Uint8Array;
-  since: Date;
-  until: Date;
-  evidence: Uint8Array;
-  content: Uint8Array;
-}
-
-/** Let the signer `grantor` give its word to the authority `grantee`. */
-export async function grant(place: Place, grantor: Signer, grantee: Uint8Array, since: Date, until: Date): Promise<Grant> {
-  const content = result((a, out) => {
-    const [from, to] = [a.view(grantor.authority), a.view(grantee)];
-    return lib().hpt_grant(place.pointer, from, to, seconds(since), seconds(until), out);
-  });
-  const evidence = await grantor.prove(place, Kind.GRANT, content);
-  return { grantor: grantor.authority, grantee, since, until, evidence, content };
+/** Let the signer sign the content, and add the proof to the frame. */
+async function signed(place: Place, signer: Signer, kind: number, [frame, content]: [Bytes, Bytes]): Promise<Bytes> {
+  const proof = await signer.prove(place, kind, content);
+  return result((a, out) => lib().hpt_signed(a.view(frame), a.view(proof), out));
 }
 
 /**
- * A signer that got a grant. It speaks for the grantor. With `recorded`, proofs are short, but they convince only places that
- * have recorded the grant.
+ * The signer `grantor` lets the authority `grantee` sign for it, from one second to another, both included. Let the grant begin
+ * some minutes ago, because clocks differ. The result is a byte string, to be stored and sent.
  */
+export async function grant(place: Place, grantor: Signer, grantee: Uint8Array, since: Date, until: Date): Promise<Bytes> {
+  const [begin, end] = [seconds(since), seconds(until)];
+  return signed(place, grantor, Kind.GRANT, unsigned((a, frame, content) => {
+    const [from, to] = [a.view(grantor.authority), a.view(grantee)];
+    return lib().hpt_grant(place.pointer, from, to, begin, end, frame, content);
+  }));
+}
+
+/** What a grant says. */
+export interface Grant {
+  grantor: Bytes;
+  grantee: Bytes;
+  since: Date;
+  until: Date;
+  epoch: bigint;
+}
+
+/** This does not check the grant. See `Place.checkGrant`. */
+export function readGrant(grant: Uint8Array): Grant {
+  let out = 0;
+  return call(
+    (a) => lib().hpt_grant_read(a.view(grant), (out = a.structure(40)), out + 8, out + 16, out + 24, out + 32),
+    () => {
+      const [since, until, epoch] = [date(out + 16), date(out + 24), numbers.getBigUint64(out + 32, true)];
+      return { grantor: take(out), grantee: take(out + 8), since, until, epoch };
+    },
+  );
+}
+
+/**
+ * The proof of the grantee and the grant together are a proof of the grantor. With `recorded`, the result is short, because it
+ * does not contain the grant, but it convinces only places that have recorded the grant.
+ */
+export function grantedProof(place: Place, grant: Uint8Array, proof: Uint8Array, recorded = false): Bytes {
+  return result((a, out) => lib().hpt_granted_proof(place.pointer, a.view(grant), recorded ? 1 : 0, a.view(proof), out));
+}
+
+/** A signer that got a grant, and signs for the grantor. For `recorded`, see `grantedProof`. */
 export class Granted implements Signer {
-  readonly #grant: Grant;
+  readonly authority: Bytes;
+  readonly #grant: Uint8Array;
   readonly #signer: Signer;
   readonly #recorded: boolean;
 
-  constructor(grant: Grant, signer: Signer, recorded = false) {
+  constructor(grant: Uint8Array, signer: Signer, recorded = false) {
+    const { grantor, grantee } = readGrant(grant), mine = signer.authority;
+    if (grantee.length !== mine.length || grantee.some((b, i) => b !== mine[i])) throw new Refused(Reason.OTHER_KEY);
+    this.authority = grantor;
     this.#grant = grant;
     this.#signer = signer;
     this.#recorded = recorded;
   }
 
-  get authority(): Uint8Array {
-    return this.#grant.grantor;
-  }
-
   async prove(place: Place, kind: number, content: Data): Promise<Bytes> {
-    const g = this.#grant, proof = await this.#signer.prove(place, kind, content);
-    return result((a, out) => {
-      const evidence = a.view(this.#recorded ? undefined : g.evidence), grantee = a.view(g.grantee);
-      const [since, until] = [seconds(g.since), seconds(g.until)];
-      return lib().hpt_granted_proof(place.pointer, grantee, since, until, evidence, a.view(proof), out);
-    });
+    return grantedProof(place, this.#grant, await this.#signer.prove(place, kind, content), this.#recorded);
   }
 }
 
-/** Proofs for many statements of one kind, with one signature. */
+/**
+ * The signer `author` ends a grant that it signed, or a stream. `frame` is the grant, or the first frame of the stream. The result
+ * is for `Place.revoke`.
+ */
+export async function revocation(place: Place, author: Signer, frame: Uint8Array): Promise<Bytes> {
+  return signed(place, author, Kind.REVOKE, unsigned((a, revocation, request) =>
+    lib().hpt_revocation(place.pointer, a.view(author.authority), a.view(frame), revocation, request)));
+}
+
+/**
+ * The signer `author` ends every grant and every stream that it signed so far. The result is for `Place.revoke`.
+ *
+ * Single messages that it signed go on to count: whoever does not want that has to stop trusting the author.
+ *
+ * Give the result to the place of the author as well, again after every start. Otherwise the author goes on to make grants and
+ * streams that all others refuse with `Reason.OLD_EPOCH`.
+ */
+export async function revocationOfAll(place: Place, author: Signer): Promise<Bytes> {
+  return signed(place, author, Kind.REVOKE_ALL, unsigned((a, revocation, request) =>
+    lib().hpt_revocation_of_all(place.pointer, a.view(author.authority), revocation, request)));
+}
+
+/** Whose revocation this is. This does not check it. */
+export function revocationAuthor(revocation: Uint8Array): Bytes {
+  return result((a, out) => lib().hpt_revocation_author(a.view(revocation), out));
+}
+
+/** Proofs for many statements of one kind, with one signature if possible. */
 export async function proveAll(
   place: Place, signer: Signer, kind: number, contents: readonly Data[],
 ): Promise<Uint8Array[]> {
   if (signer.proveAll) return signer.proveAll(place, kind, contents);
   if (contents.length < 2) return Promise.all(contents.map((c) => signer.prove(place, kind, c)));
   const n = contents.length;
-  const list = result((a, out) => lib().hpt_list(place.pointer, kind, a.views(contents), n, out));
+  const list = result((a, out) => lib().hpt_list(place.pointer, u8(kind), a.views(contents), n, out));
   const proof = await signer.prove(place, Kind.LIST, list);
   let out = 0;
   return call(
@@ -618,20 +818,6 @@ export async function proveAll(
     },
     () => contents.map((_, i) => take(out + 8 * i)),
   );
-}
-
-/**
- * The evidence for `Place.revoke`. `kind` and `content` are those of the statement that began it: `Kind.GRANT` and
- * `Grant.content`, or `Kind.OPEN` and `Source.content`.
- */
-export async function revocation(place: Place, author: Signer, kind: number, content: Uint8Array): Promise<Uint8Array> {
-  return author.prove(place, Kind.REVOKE, place.digest(kind, content));
-}
-
-/** The evidence for `Place.revokeAll`. */
-export async function revocationOfAll(place: Place, author: Signer): Promise<Uint8Array> {
-  const content = result((a, out) => lib().hpt_revoke_all_content(place.pointer, a.view(author.authority), out));
-  return author.prove(place, Kind.REVOKE_ALL, content);
 }
 
 // ---- Streams ----
@@ -658,28 +844,34 @@ export class Invitation extends Handle {
   }
 
   /**
-   * Ask until some time. The best offer comes first. Without offers, there is no key. `me` may be missing, but nobody
-   * encrypts for a reader that does not say who it is.
+   * The invitation counts until `until`, or for ten minutes: the clock of the source may be ahead. The best offer comes first.
+   * With an empty list of offers, there is no key, and nothing is encrypted. `me` may be missing, but nobody encrypts for a
+   * reader that does not say who it is.
    */
-  static async open(place: Place, me: Signer | undefined, until: Date, offers = OFFERS): Promise<Invitation> {
+  static async open(place: Place, me: Signer | undefined, until?: Date, offers = OFFERS): Promise<Invitation> {
+    const end = until ? seconds(until) : seconds(place.time) + 600n;
     let content = new Uint8Array();
     const invitation = new Handle("invitation", made((a, out) => {
       const pairs = a.structure(8 * offers.length), name = a.view(me?.authority), text = a.structure(8);
       offers.forEach((o, i) => {
-        numbers.setInt32(pairs + 8 * i, o.seal, true);
-        numbers.setInt32(pairs + 8 * i + 4, o.agreement, true);
+        numbers.setInt32(pairs + 8 * i, i32(o.seal), true);
+        numbers.setInt32(pairs + 8 * i + 4, i32(o.agreement), true);
       });
-      const code = lib().hpt_invitation_new(place.pointer, name, seconds(until), pairs, offers.length, out, text);
+      const code = lib().hpt_invitation_new(place.pointer, name, end, pairs, offers.length, out, text);
       lib();
       if (!code) content = take(text);
       return code;
     }));
-    const proof = await me?.prove(place, Kind.INVITE, content);
-    return new Invitation(invitation.give(), proof);
+    try {
+      const proof = await me?.prove(place, Kind.INVITE, content);
+      return new Invitation(invitation.give(), proof);
+    } finally {
+      invitation.free(); // if it was not given away
+    }
   }
 }
 
-/** The source checked an invitation and agreed on a key. This is for one stream. */
+/** The source checked an invitation and agreed on a key. An answer is for one stream. */
 export class Answer extends Handle {
   /** Who asked. Look whether it is welcome before you go on. */
   readonly reader: Bytes;
@@ -714,58 +906,66 @@ export interface Terms {
   signer?: Uint8Array | undefined;
   /** Send the authority of the author along, for readers that know only its hash. */
   introduce?: boolean | undefined;
-  /** For the reader that asked for the stream. */
+  /** For the reader that asked for the stream. The stream uses it up, also if it cannot be opened. */
   answer?: Answer | undefined;
 }
 
 /** The sending side of a stream. Send `frame` first. */
 export class Source extends Handle {
   readonly frame: Bytes;
-  /** What `revocation` needs to end the stream, together with `Kind.OPEN`. */
-  readonly content: Bytes;
+  /** What the stream is known by. */
+  readonly stream: Bytes;
+  /** The last second in which the stream counts, which is not after the end of a grant that was used to open it. */
+  readonly until: Date;
+  /** Whether messages are encrypted. */
+  readonly encrypted: boolean;
   readonly #place: Place;
   readonly #overhead: number;
 
-  private constructor(place: Place, content: Bytes, pointer: number, frame: Bytes) {
+  private constructor(place: Place, pointer: number, frame: Bytes) {
     super("source", pointer);
     this.#place = place;
-    this.content = content;
     this.frame = frame;
     this.#overhead = lib().hpt_source_overhead(pointer) as number;
+    let out = 0;
+    [this.stream, this.until, this.encrypted] = call(
+      (a) => lib().hpt_source_about(pointer, (out = a.structure(24)), out + 8, out + 16),
+      () => [take(out), date(out + 8), numbers.getUint8(out + 16) === 1] as const,
+    );
   }
 
   /** Open a stream. */
   static async open(place: Place, author: Signer, terms: Terms): Promise<Source> {
+    const window = u32(terms.window ?? 1000), since = terms.since ? seconds(terms.since) : 0n, until = seconds(terms.until);
     const answer = terms.answer?.give() ?? 0;
     let content = new Uint8Array(), frame = new Uint8Array();
     const draft = new Handle("draft", made((a, out) => {
       const t = a.structure(48), text = a.structure(8);
       numbers.setUint8(t, terms.anyOrder ? 1 : 0);
       numbers.setUint8(t + 1, terms.introduce ? 1 : 0);
-      numbers.setUint32(t + 4, terms.window ?? 1000, true);
+      numbers.setUint32(t + 4, window, true);
       a.put(t + 8, terms.audience);
       a.put(t + 16, terms.label);
       a.put(t + 24, terms.signer);
-      numbers.setBigUint64(t + 32, seconds(terms.since), true);
-      numbers.setBigUint64(t + 40, seconds(terms.until), true);
+      numbers.setBigUint64(t + 32, since, true);
+      numbers.setBigUint64(t + 40, until, true);
       const code = lib().hpt_draft_new(place.pointer, a.view(author.authority), t, answer, out, text);
       lib();
       if (!code) content = take(text);
       return code;
     }));
-    const proof = await author.prove(place, Kind.OPEN, content);
-    const pointer = made((a, out) => {
-      const text = a.structure(8), code = lib().hpt_source_new(draft.give(), a.view(proof), out, text);
-      lib();
-      if (!code) frame = take(text);
-      return code;
-    });
-    return new Source(place, content, pointer, frame);
-  }
-
-  /** What the stream is known by. */
-  get stream(): Bytes {
-    return this.#place.digest(Kind.OPEN, this.content);
+    try {
+      const proof = await author.prove(place, Kind.OPEN, content);
+      const pointer = made((a, out) => {
+        const text = a.structure(8), code = lib().hpt_source_new(draft.give(), a.view(proof), out, text);
+        lib();
+        if (!code) frame = take(text);
+        return code;
+      });
+      return new Source(place, pointer, frame);
+    } finally {
+      draft.free(); // if it was not given away
+    }
   }
 
   /** How many messages fit before a checkpoint has to be sent. */
@@ -795,7 +995,8 @@ export class Source extends Handle {
 
   /**
    * One signature for everything since the last time. The first frame is the checkpoint, the others are the messages that were
-   * added. `last`: nothing follows. If this fails, it can be tried again. The stream can go on while the signer is busy.
+   * added. These may be lost or change places, but each of them needs the checkpoint: it is best sent several times. `last`:
+   * nothing follows. If this fails, the messages wait again. The stream can go on while the signer is busy.
    */
   async checkpoint(signer: Signer, last = false): Promise<Uint8Array[]> {
     const content = this.cut(last);
@@ -812,7 +1013,10 @@ export class Source extends Handle {
     return result((_, out) => lib().hpt_source_cut(this.pointer, last ? 1 : 0, out));
   }
 
-  /** The second half of `checkpoint`: the frames to send. */
+  /**
+   * The second half of `checkpoint`: the frames to send. This refuses a proof that no reader would accept. Then call it again
+   * with the right one, or `putBack`.
+   */
   confirm(proof: Uint8Array): Bytes[] {
     const frames = [];
     let next = result((a, out) => lib().hpt_source_checkpoint(this.pointer, a.view(proof), out));
@@ -865,23 +1069,33 @@ export class Reader extends Handle {
   readonly stream: Bytes;
   /** What the author wrote on the stream for the application. */
   readonly label: Bytes;
+  /** The keys that signed the opening. See `Signers`. */
+  readonly signers: Bytes[];
+  /** The last second in which the stream counts, which is not after the end of a grant that was used to open it. */
+  readonly until: Date;
+  /** Whether messages are encrypted. */
+  readonly encrypted: boolean;
 
   /** Begin to read a stream with its first frame. */
   constructor(place: Place, expect: Expect, frame: Uint8Array) {
+    const window = u32(expect.window ?? 1 << 20), keep = u32(expect.keep ?? 0);
     super("reader", made((a, out) => {
       const e = a.structure(40);
       a.put(e, expect.author);
       a.put(e + 8, expect.authorId);
       a.put(e + 16, expect.me);
       numbers.setUint32(e + 24, expect.invitation?.pointer ?? 0, true);
-      numbers.setUint32(e + 28, expect.window ?? 1 << 20, true);
-      numbers.setUint32(e + 32, expect.keep ?? 0, true);
+      numbers.setUint32(e + 28, window, true);
+      numbers.setUint32(e + 32, keep, true);
       return lib().hpt_reader_new(place.pointer, e, a.view(frame), out);
     }));
-    let out = 0;
-    [this.author, this.stream, this.label] = call(
-      (a) => lib().hpt_reader_about(this.pointer, (out = a.structure(24)), out + 8, out + 16),
-      () => [take(out), take(out + 8), take(out + 16)] as const,
+    let b = 0;
+    [this.author, this.stream, this.label, this.signers, this.until, this.encrypted] = call(
+      (a) => lib().hpt_reader_about(this.pointer, (b = a.structure(48)), b + 8, b + 16, b + 24, b + 32, b + 40),
+      () => {
+        const until = date(b + 32), encrypted = numbers.getUint8(b + 40) === 1;
+        return [take(b), take(b + 8), take(b + 16), split(take(b + 24)), until, encrypted] as const;
+      },
     );
   }
 
@@ -902,7 +1116,10 @@ export class Reader extends Handle {
     );
   }
 
-  /** Check the checkpoints that arrived. In a stream in order, one signature covers all of them. */
+  /**
+   * Check the checkpoints that arrived. In a stream in order, one signature covers all of them. If one of them is not genuine,
+   * this throws `Refused`, but the others count all the same.
+   */
   settle(): void {
     call(() => lib().hpt_reader_settle(this.pointer), done);
   }
@@ -912,8 +1129,17 @@ export class Reader extends Handle {
     return BigInt.asUintN(64, lib().hpt_reader_proven(this.pointer) as bigint);
   }
 
-  /** Something that proves one message to others. `frame` is needed only for streams for everybody in any order. */
+  /** The sender said that nothing follows. If it said so with a checkpoint, `settle` has checked it. */
+  get ended(): boolean {
+    return lib().hpt_reader_ended(this.pointer) === 1;
+  }
+
+  /**
+   * Something that proves one message to others. The checkpoint that covers it has to be among those that are kept. `frame` is
+   * needed only for streams for everybody in any order.
+   */
   evidence(position: bigint, frame?: Uint8Array): Bytes {
+    if (position !== BigInt.asUintN(64, position)) throw new RangeError(`${position} is not a position`);
     return result((a, out) => lib().hpt_reader_evidence(this.pointer, position, a.view(frame), out));
   }
 }

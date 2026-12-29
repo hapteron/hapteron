@@ -27,6 +27,10 @@ pub enum Type {
     Checkpoint = 4,
     /// For anybody: this message was part of a stream.
     Evidence = 5,
+    /// For anybody: one authority lets another one sign for it.
+    Grant = 6,
+    /// For anybody: a grant or a stream is over, or all of them.
+    Revocation = 7,
 }
 
 /// The beginning of a frame.
@@ -50,6 +54,8 @@ impl Header {
             3 => Type::Data,
             4 => Type::Checkpoint,
             5 => Type::Evidence,
+            6 => Type::Grant,
+            7 => Type::Revocation,
             _ => return Err(Refusal::Malformed),
         };
         if version != VERSION || (length as usize) < HEAD {
@@ -58,10 +64,20 @@ impl Header {
         Ok(Some(Header { length, kind, flags }))
     }
 
+    /// Whether nothing follows after this message or this checkpoint.
+    pub fn last(&self) -> bool {
+        self.flags & END != 0
+    }
+
     /// The first bytes of the stream that a message or a checkpoint belongs to. This is for finding the right reader. The
     /// reader checks it again.
     pub fn stream(frame: &[u8]) -> Option<[u8; 8]> {
         frame.get(HEAD..HEAD + 8)?.try_into().ok()
+    }
+
+    /// The position of a message, or of the first message that a checkpoint covers.
+    pub fn position(frame: &[u8]) -> Option<u64> {
+        frame.get(HEAD + 8..BEFORE)?.try_into().ok().map(u64::from_be_bytes)
     }
 
     pub(crate) fn write(kind: Type, flags: u8, length: usize, out: &mut [u8]) -> Result<(), Refusal> {
@@ -173,7 +189,7 @@ impl<'a> Opening<'a> {
             (false, Order::Any) => self.window == 0,
             (false, Order::Every) => true,
         };
-        if fine { Ok(()) } else { Err(Refusal::WrongForm) }
+        if fine { Ok(()) } else { Err(Refusal::NotThisKind) }
     }
 
     /// The authority whose proof a checkpoint needs.

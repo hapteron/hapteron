@@ -43,7 +43,7 @@ final class Peer {
         Key me = Key.generate(ED25519);
         Instant until = Instant.now().plusSeconds(60);
         Invitation invitation = seal == 0
-            ? new Invitation(place, me, until)
+            ? Invitation.withoutKey(place, me, until)
             : new Invitation(place, me, until, new Invitation.Offer(seal, X_WING));
         say(invitation.frame());
         Expect expect = Expect.from(hear()).answering(invitation, me.authority()).withWindow(window).keeping(10);

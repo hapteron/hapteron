@@ -58,7 +58,7 @@ def java(work, source):
 def go(work, source):
     (work / "main.go").write_text(source)
     (work / "go.mod").write_text(
-        f"module example\n\ngo 1.24\n\nrequire hapteron v0.0.0\n\nreplace hapteron => {HERE / 'go'}\n"
+        f"module example\n\ngo 1.24\n\nrequire hapteron v0.0.0\n\nreplace hapteron => \"{HERE / 'go'}\"\n"
     )
     return run("go", "run", ".", cwd=work)
 

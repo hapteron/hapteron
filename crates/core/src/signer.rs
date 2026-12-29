@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
-use crate::{Digest, Domain, Id, Kind, Refusal, Statement, Tree, authority, proofs};
+use crate::{Digest, Domain, Grant, Id, Kind, Refusal, Statement, Tree, authority, proofs};
 
 /// Something that can speak for an authority: a key in memory, in another process, in a security module, or several of
 /// these together.
@@ -49,6 +49,12 @@ impl Native {
     ) -> Result<Self, Refusal> {
         Ok(Native { authority: authority::key(id, public)?, sign: Box::new(sign) })
     }
+
+    /// A proof for a statement of which only the digest is at hand: see [`Domain::digester`]. Other signers do not have
+    /// this, because they have to see what they sign.
+    pub fn prove_digest(&self, digest: &Digest) -> Result<Vec<u8>, Refusal> {
+        (self.sign)(digest).map(|signature| proofs::key(&signature)).ok_or(Refusal::NotSigned)
+    }
 }
 
 impl Signer for Native {
@@ -56,7 +62,7 @@ impl Signer for Native {
         &self.authority
     }
     fn prove(&self, statement: &Statement<'_>) -> Result<Vec<u8>, Refusal> {
-        (self.sign)(&statement.digest).map(|signature| proofs::key(&signature)).ok_or(Refusal::NotSigned)
+        self.prove_digest(&statement.digest)
     }
 }
 
@@ -152,58 +158,38 @@ impl Signer for Limited {
     }
 }
 
-/// An authority that a grantor gave its word to. The proofs are for the grantor.
+/// An authority that may sign for a grantor. Its proofs are proofs of the grantor.
 pub struct Delegate {
-    grantor: Vec<u8>,
+    grant: Grant,
     grantee: Box<dyn Signer>,
-    since: u64,
-    until: u64,
-    shown: Shown,
-}
-
-/// What a [`Delegate`] shows of its grant.
-enum Shown {
-    Evidence(Vec<u8>),
-    /// It is recorded. This is the hash of the grantee.
-    Recorded(Digest),
+    /// The verifiers have recorded the grant. This is the hash of the grantee.
+    recorded: Option<Digest>,
 }
 
 impl Delegate {
-    /// Let `grantor` sign a grant to `grantee`. `epoch` is the current one of the grantor.
-    pub fn new(
-        domain: &Domain,
-        grantor: &dyn Signer,
-        grantee: Box<dyn Signer>,
-        since: u64,
-        until: u64,
-        epoch: u64,
-    ) -> Result<Self, Refusal> {
-        let content = domain.grant_content(grantor.authority(), grantee.authority(), since, until, epoch);
-        let evidence = grantor.prove(&domain.statement(Kind::Grant, &content))?;
-        Ok(Self::with_evidence(grantor.authority(), grantee, since, until, &evidence))
+    /// Every proof shows the grant, so that everybody can check it.
+    pub fn new(grant: &Grant, grantee: Box<dyn Signer>) -> Result<Self, Refusal> {
+        if grantee.authority() != grant.grantee {
+            return Err(Refusal::OtherKey);
+        }
+        Ok(Delegate { grant: grant.clone(), grantee, recorded: None })
     }
 
-    /// The grant was signed before, perhaps by a key that is kept elsewhere.
-    pub fn with_evidence(grantor: &[u8], grantee: Box<dyn Signer>, since: u64, until: u64, evidence: &[u8]) -> Self {
-        Delegate { grantor: grantor.to_vec(), grantee, since, until, shown: Shown::Evidence(evidence.to_vec()) }
-    }
-
-    /// The verifiers have recorded the grant and know the grantee, so that the proofs need neither.
-    pub fn recorded(domain: &Domain, grantor: &[u8], grantee: Box<dyn Signer>, since: u64, until: u64) -> Self {
-        let shown = Shown::Recorded(domain.id(grantee.authority()));
-        Delegate { grantor: grantor.to_vec(), grantee, since, until, shown }
+    /// The proofs are much shorter, but count only where the grant was [recorded](crate::World::record).
+    pub fn recorded(domain: &Domain, grant: &Grant, grantee: Box<dyn Signer>) -> Result<Self, Refusal> {
+        Ok(Delegate { recorded: Some(domain.id(&grant.grantee)), ..Self::new(grant, grantee)? })
     }
 }
 
 impl Signer for Delegate {
     fn authority(&self) -> &[u8] {
-        &self.grantor
+        &self.grant.grantor
     }
     fn prove(&self, statement: &Statement<'_>) -> Result<Vec<u8>, Refusal> {
         let proof = self.grantee.prove(statement)?;
-        match &self.shown {
-            Shown::Evidence(e) => proofs::granted(self.grantee.authority(), self.since, self.until, e, &proof),
-            Shown::Recorded(grantee) => Ok(proofs::recorded(grantee, self.since, self.until, &proof)),
+        match &self.recorded {
+            None => proofs::granted(&self.grant, &proof),
+            Some(grantee) => Ok(proofs::recorded(grantee, self.grant.since, self.grant.until, &proof)),
         }
     }
 }

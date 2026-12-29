@@ -1,6 +1,6 @@
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
-use crate::{Digest, Hash, Id, Modules, Refusal, bytes::put_sized};
+use crate::{Digest, Hash, Hashing, Id, Modules, Refusal, bytes::put_sized};
 
 const MARK: &[u8] = b"Hapteron/1";
 
@@ -8,7 +8,7 @@ const MARK: &[u8] = b"Hapteron/1";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Kind {
-    /// An authority gives its word to another one.
+    /// An authority lets another one sign for it.
     Grant = 1,
     /// A grant or a stream is over.
     Revoke = 2,
@@ -112,28 +112,39 @@ impl Domain {
         Statement { kind, content, digest: self.digest(kind, [content, &[], &[], &[], &[], &[]]) }
     }
 
+    /// The digest of a statement whose content arrives in pieces, for example from a large file.
+    pub fn digester(&self, kind: Kind) -> Digester {
+        let mut hash = self.hash.start();
+        hash.add(&self.prefix);
+        hash.add(&[kind as u8]);
+        Digester { hash, width: self.width() }
+    }
+
     pub(crate) fn grant(&self, grantor: &[u8], grantee: &[u8], since: u64, until: u64, epoch: u64) -> Digest {
         let (s, u, e) = (since.to_be_bytes(), until.to_be_bytes(), epoch.to_be_bytes());
         self.digest(Kind::Grant, [grantor, grantee, &s, &u, &e, &[]])
     }
 
-    /// What to sign to give one's word to another authority.
-    pub fn grant_content(&self, grantor: &[u8], grantee: &[u8], since: u64, until: u64, epoch: u64) -> Vec<u8> {
-        let mut c = self.id(grantor).to_vec();
-        c.extend_from_slice(&self.id(grantee));
-        c.extend([since, until, epoch].iter().flat_map(|n| n.to_be_bytes()));
-        c
-    }
-
-    /// What to sign to end everything of this epoch.
-    pub fn revoke_all_content(&self, author: &[u8], epoch: u64) -> Vec<u8> {
-        let mut c = self.id(author).to_vec();
-        c.extend_from_slice(&epoch.to_be_bytes());
-        c
-    }
-
     pub(crate) fn leaf(&self, position: u64, salt: &[u8], message: &[u8]) -> Digest {
         self.run(&[&[0], &position.to_be_bytes(), &[salt.len() as u8], salt, message])
+    }
+}
+
+/// A digest that is not finished. See [`Domain::digester`].
+pub struct Digester {
+    hash: Box<dyn Hashing>,
+    width: usize,
+}
+
+impl Digester {
+    /// The next piece of the content.
+    pub fn add(&mut self, piece: &[u8]) {
+        self.hash.add(piece);
+    }
+
+    /// The digest of the statement.
+    pub fn finish(self) -> Digest {
+        Digest::fill(self.width, |out| self.hash.finish(out))
     }
 }
 

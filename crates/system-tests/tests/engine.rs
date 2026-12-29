@@ -52,6 +52,10 @@ fn place() -> Place {
     Place::new(modules, d).with_clock(|| 5)
 }
 
+fn message<'a>(p: &Place, content: &'a [u8]) -> Statement<'a> {
+    p.domain.statement(Kind::Message, content)
+}
+
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hapteron-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -82,7 +86,7 @@ fn few_signatures_for_many_threads() {
     assert!((10..=30).contains(&n), "{n} signatures for 80 statements");
 
     // whoever submits without waiting gets even more out of one signature
-    let tickets: Vec<_> = (0..500u16).map(|i| batcher.submit(Kind::Message, i.to_be_bytes().to_vec())).collect();
+    let tickets: Vec<_> = (0..500u16).map(|i| batcher.submit(&message(&p, &i.to_be_bytes()))).collect();
     count.store(0, Relaxed);
     drop(batcher); // signs what is left
     for (i, t) in tickets.into_iter().enumerate() {
@@ -98,15 +102,15 @@ fn a_batcher_without_a_thread() {
     let p = place();
     let (signer, count, broken) = slow(ED25519, 0);
     let batcher = Batcher::manual(p.domain.clone(), signer, 3);
-    let mut tickets: Vec<_> = (0..4u8).map(|i| batcher.submit(Kind::Message, vec![i])).collect();
+    let mut tickets: Vec<_> = (0..4u8).map(|i| batcher.submit(&message(&p, &[i]))).collect();
     assert_eq!(tickets.pop().unwrap().wait(), Err(Refusal::Busy));
     assert!(tickets.iter_mut().all(|t| t.take().is_none()));
     assert_eq!((batcher.poll(), batcher.poll(), count.load(Relaxed)), (3, 0, 1));
     assert!(tickets.into_iter().all(|t| t.wait().is_ok()));
-    assert!(batcher.prove(&p.domain.statement(Kind::Message, b"x")).is_ok(), "it polls itself");
+    assert!(batcher.prove(&message(&p, b"x")).is_ok(), "it polls itself");
     broken.store(true, Relaxed);
-    assert_eq!(batcher.prove(&p.domain.statement(Kind::Message, b"x")), Err(Refusal::NotSigned));
-    let left = batcher.submit(Kind::Message, vec![]);
+    assert_eq!(batcher.prove(&message(&p, b"x")), Err(Refusal::NotSigned));
+    let left = batcher.submit(&message(&p, b""));
     drop(batcher);
     assert_eq!(left.wait(), Err(Refusal::Gone));
 }
@@ -118,7 +122,7 @@ fn a_limited_signer_signs_one_by_one() {
     let limited = Limited::to_kind(&p.domain, Id::Number(SHA_256), Kind::Checkpoint, Box::new(key(ED25519))).unwrap();
     let batcher = Batcher::manual(p.domain.clone(), limited, 9);
     let kinds = [Kind::Checkpoint, Kind::Message, Kind::Checkpoint];
-    let tickets = kinds.map(|k| batcher.submit(k, vec![1]));
+    let tickets = kinds.map(|k| batcher.submit(&p.domain.statement(k, &[1])));
     batcher.poll();
     assert_eq!(tickets.map(|t| t.wait().err()), [None, Some(Refusal::NotAllowed), None]);
 }
@@ -136,7 +140,7 @@ fn a_ticket_can_be_awaited() {
     let p = place();
     let batcher = Batcher::new(p.domain.clone(), slow(ED25519, 5).0, 9);
     let mut both = pin!(async {
-        let (a, b) = (batcher.submit(Kind::Message, vec![1]), batcher.submit(Kind::Message, vec![2]));
+        let (a, b) = (batcher.submit(&message(&p, &[1])), batcher.submit(&message(&p, &[2])));
         (a.await.is_ok(), b.await.is_ok())
     });
     let waker = Waker::from(Arc::new(Unpark(thread::current())));
@@ -165,10 +169,10 @@ fn streams_in_the_background() {
             let (signer, count, broken) = slow(ML_DSA_65, 3);
             let signer = Arc::new(Batcher::new(p.domain.clone(), signer, 100));
             let offers = sealed.then_some((Id::Number(AES_256_GCM), Id::Number(X_WING)));
-            let i = Invitation::new(&p.domain, &p.modules, Some(&me), 9, [0; 32], offers.as_slice()).unwrap();
+            let i = Invitation::new(&p.world(), Some(&me), 9, [0; 32], offers.as_slice()).unwrap();
             let answer = Asked::read(&p.domain, i.frame()).unwrap().accept(&p.world()).unwrap();
             let t = terms(order, window);
-            let (mut publisher, open) = Publisher::open(&p.domain, &*signer, signer.clone(), &t, Some(answer)).unwrap();
+            let (mut publisher, open) = Publisher::open(p.clone(), &*signer, signer.clone(), &t, Some(answer)).unwrap();
             let e = Expect {
                 author: Author::Known(SignLater::authority(&*signer)),
                 me: Some(me.authority()),
@@ -234,13 +238,113 @@ fn streams_in_the_background() {
     }
 }
 
+/// A signer that says no, or that signs something else.
+struct Moody {
+    inner: Native,
+    mood: Arc<AtomicUsize>,
+}
+
+const FINE: usize = 0;
+const FAILS: usize = 1;
+
+impl Signer for Moody {
+    fn authority(&self) -> &[u8] {
+        self.inner.authority()
+    }
+    fn prove(&self, statement: &Statement<'_>) -> Result<Vec<u8>, Refusal> {
+        match self.mood.load(Relaxed) {
+            FINE => self.inner.prove(statement),
+            FAILS => Err(Refusal::NotSigned),
+            _ => self.inner.prove(&message(&place(), b"something else")),
+        }
+    }
+}
+
+/// Without a signer, messages go on as long as there is room for them, and all of them are proven once it is back. A
+/// proof that no reader would accept is not sent.
+#[test]
+fn messages_go_on_without_a_signer() {
+    let p = place();
+    for (mood, why) in [(FAILS, Refusal::NotSigned), (2, Refusal::BadSignature)] {
+        let now = Arc::new(AtomicUsize::new(FINE));
+        let signer = Moody { inner: key(ED25519), mood: now.clone() };
+        let author = signer.authority().to_vec();
+        let signer = Arc::new(Batcher::new(p.domain.clone(), signer, 100));
+        let t = terms(Order::Every, 50);
+        let (mut publisher, first) = Publisher::open(p.clone(), &*signer, signer.clone(), &t, None).unwrap();
+        let mut frames = Vec::new();
+        now.store(mood, Relaxed);
+        for _ in 0..50 {
+            publisher.send(b"x", &mut |f| frames.push(f.to_vec())).unwrap();
+            thread::sleep(Duration::from_micros(200));
+        }
+        let mut nothing = |_: &[u8]| unreachable!("there is no signature");
+        assert_eq!(publisher.wait(&mut nothing), Err(why), "this says what is wrong");
+        while publisher.poll(&mut nothing) == Ok(()) {}
+        assert!(matches!(publisher.send(b"x", &mut nothing), Err(e) if e == why || e == Refusal::CheckpointDue));
+        now.store(FINE, Relaxed);
+        while publisher.wait(&mut |f| frames.push(f.to_vec())).is_err() {}
+        publisher.send(b"y", &mut |f| frames.push(f.to_vec())).unwrap();
+        publisher.finish(&mut |f| frames.push(f.to_vec())).unwrap();
+
+        let mut follower = Follower::open(p.clone(), Pool::new(0), &Expect::of(&author), &first).unwrap();
+        for f in &mut frames {
+            follower.take(f).unwrap();
+            follower.poll().unwrap();
+        }
+        follower.wait().unwrap();
+        assert_eq!((follower.reader().proven(), follower.reader().ended()), (51, true));
+    }
+    let (author, other) = (Batcher::new(p.domain.clone(), key(ED25519), 9), key(ED25519));
+    let other = Arc::new(Batcher::new(p.domain.clone(), other, 9));
+    let result = Publisher::open(p.clone(), &author, other, &terms(Order::Every, 50), None);
+    assert_eq!(result.err(), Some(Refusal::OtherKey));
+}
+
+/// While one signature is checked, further checkpoints wait, and then only the newest one is checked. Each of them can
+/// still be shown to others.
+#[test]
+fn every_checkpoint_is_good_evidence() {
+    let (p, author, pool) = (place(), key(ED25519), Pool::new(1));
+    let (mut source, first) = Source::open(&p.world(), &author, &terms(Order::Every, 100), None).unwrap();
+    let mut follower = Follower::open(p.clone(), pool.clone(), &Expect::of(author.authority()), &first).unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let busy = pool.run(move || wait.recv().map_err(|_| Refusal::Gone));
+    let mut claims = Vec::new();
+    for round in 0..4 {
+        for _ in 0..10 {
+            let mut frame = vec![0; 1 + source.overhead()];
+            source.data(b"x", &mut frame).unwrap();
+            follower.take(&mut frame).unwrap();
+        }
+        let batch = source.cut(false).unwrap();
+        let mut frame = source.checkpoint(&p.world(), &batch, &author.prove(&batch.statement()).unwrap()).unwrap();
+        if round == 2 {
+            *frame.last_mut().unwrap() ^= 1; // the signature is damaged on its way
+        }
+        let Received::Checkpoint(claim) = follower.take(&mut frame).unwrap() else { panic!("a checkpoint") };
+        claims.push(claim);
+    }
+    assert_eq!(follower.reader().proven(), 0, "nothing can be checked yet");
+    go.send(()).unwrap();
+    busy.wait().unwrap();
+    follower.wait().unwrap();
+    assert_eq!(follower.reader().proven(), 40);
+    for (claim, position) in claims.iter().zip([3, 13, 23, 33]) {
+        let evidence = claim.evidence(position).unwrap();
+        let shown = p.world().check_evidence(author.authority(), b"x", &evidence).map(|s| s.position);
+        assert_eq!(shown, if position == 23 { Err(Refusal::BadSignature) } else { Ok(position) });
+        assert_eq!(claim.check(&p.world()), shown.map(drop), "this says so before");
+    }
+}
+
 #[test]
 fn patience_saves_signatures() {
     let p = place();
     let (signer, count, _) = slow(ED25519, 0);
     let signer = Arc::new(Batcher::new(p.domain.clone(), signer, 100));
     let t = terms(Order::Every, 1000);
-    let (publisher, _) = Publisher::open(&p.domain, &*signer, signer.clone(), &t, None).unwrap();
+    let (publisher, _) = Publisher::open(p.clone(), &*signer, signer.clone(), &t, None).unwrap();
     let mut publisher = publisher.with_patience(Duration::from_secs(60));
     count.store(0, Relaxed);
     for _ in 0..499 {
@@ -259,7 +363,7 @@ fn a_key_in_another_process() {
     let path = dir.join("socket");
     let start = |signer: Slow, path: PathBuf| {
         let kinds = vec![Kind::Message, Kind::Open];
-        let served = Served { name: "main".into(), signer: Box::new(signer), kinds };
+        let served = Served { name: "main".into(), signer: Box::new(signer), kinds, threads: 1 };
         let server = Server::new(&p.domain, vec![served], 5000, Counters::new());
         let listener = Server::bind(&path).unwrap();
         thread::spawn(move || server.serve(&listener));
@@ -275,8 +379,8 @@ fn a_key_in_another_process() {
 
     let remote = Remote::new(&path, "main").unwrap();
     assert_eq!(Signer::authority(&remote), name);
-    let tickets: Vec<_> = (0..2000u32).map(|i| remote.submit(Kind::Message, i.to_be_bytes().to_vec())).collect();
-    let refused = remote.submit(Kind::Grant, vec![1]);
+    let tickets: Vec<_> = (0..2000u32).map(|i| remote.submit(&message(&p, &i.to_be_bytes()))).collect();
+    let refused = remote.submit(&p.domain.statement(Kind::Grant, &[1]));
     for (i, t) in tickets.into_iter().enumerate() {
         let digest = p.domain.statement(Kind::Message, &(i as u32).to_be_bytes()).digest;
         assert_eq!(p.world().verify(&name, &digest, &t.wait().unwrap()), Ok(()));
@@ -289,8 +393,8 @@ fn a_key_in_another_process() {
         counters.contains("2000  statements") && counters.contains("1  refused: outside a restriction"),
         "{counters}"
     );
-    assert_eq!(remote.submit(Kind::Message, vec![0; 1 << 24]).wait().err(), None, "long, but not too long");
-    assert_eq!(remote.submit(Kind::Message, vec![0; 1 << 25]).wait(), Err(Refusal::TooLong));
+    assert_eq!(remote.prove(&message(&p, &vec![0; 1 << 24])).err(), None, "long, but not too long");
+    assert_eq!(remote.prove(&message(&p, &vec![0; 1 << 25])), Err(Refusal::TooLong));
 
     // a server that was stopped leaves its socket behind, and the next one takes the place
     fs::remove_file(&path).unwrap();
@@ -303,42 +407,37 @@ fn a_key_in_another_process() {
 /// The server goes away and comes back. Whoever was waiting hears about it, and the next request finds the new one.
 #[test]
 fn a_remote_key_comes_back() {
-    let dir = scratch("again");
-    let path = dir.join("socket");
+    let (p, signer) = (place(), key(ED25519));
+    let path = scratch("again").join("socket");
     let (send, receive) = std::sync::mpsc::channel();
-    let fake = |path: PathBuf| {
-        let listener = Server::bind(&path).unwrap();
-        let send = send.clone();
-        // It says which key it has, then takes one request and hangs up without an answer.
-        thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (mut s, _) = listener.accept().unwrap();
-            let mut head = [0; 6];
-            s.read_exact(&mut head).unwrap();
-            s.write_all(&[0, 0, 0, 13, 1, 0, 1, b'k', 0, 0, 2, 1, 2]).unwrap();
+    let listener = Server::bind(&path).unwrap();
+    let authority = signer.authority();
+    let keys = [&[0, 0, 0, 11 + authority.len() as u8, 2, 0, 1, b'k', 0, 0, authority.len() as u8], authority].concat();
+    // This one says on both connections which key it has, then takes one request and hangs up without an answer.
+    thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut head = [0; 6];
+        let mut connect = || {
             let (mut s, _) = listener.accept().unwrap();
             s.read_exact(&mut head).unwrap();
-            send.send(()).unwrap();
-        });
-    };
-    fake(path.clone());
+            s.write_all(&keys).unwrap();
+            s
+        };
+        connect();
+        connect().read_exact(&mut [0; 6]).unwrap();
+        send.send(()).unwrap();
+    });
     let remote = Remote::new(&path, "k").unwrap();
-    let t = remote.submit(Kind::Message, vec![1]);
+    let t = remote.submit(&message(&p, &[1]));
     receive.recv().unwrap();
     assert_eq!(t.wait(), Err(Refusal::Gone));
-    let p = place();
-    let signer = key(ED25519);
     let _ = fs::remove_file(&path);
-    assert_eq!(remote.submit(Kind::Message, vec![2]).wait(), Err(Refusal::Gone));
-    let server = Server::new(
-        &p.domain,
-        vec![Served { name: "k".into(), signer: Box::new(signer), kinds: vec![Kind::Message] }],
-        9,
-        Counters::new(),
-    );
+    assert_eq!(remote.prove(&message(&p, &[2])), Err(Refusal::Gone));
+    let served = Served { name: "k".into(), signer: Box::new(signer), kinds: vec![Kind::Message], threads: 1 };
+    let server = Server::new(&p.domain, vec![served], 9, Counters::new());
     let listener = Server::bind(&path).unwrap();
     thread::spawn(move || server.serve(&listener));
-    assert!(remote.submit(Kind::Message, vec![3]).wait().is_ok());
+    assert!(remote.prove(&message(&p, &[3])).is_ok());
 }
 
 #[test]
@@ -346,19 +445,20 @@ fn a_store_remembers() {
     let p = place();
     let path = scratch("store").join("changes");
     let author = key(ED25519);
-    let content = p.domain.grant_content(author.authority(), b"somebody", 0, 9, 0);
-    let digest = p.domain.statement(Kind::Grant, &content).digest;
-    let request = author.prove(&p.domain.statement(Kind::Revoke, &digest)).unwrap();
-    let all = author.prove(&p.domain.statement(Kind::RevokeAll, &p.domain.revoke_all_content(author.authority(), 0)));
+    let grant = Grant::new(&p.world(), &author, b"somebody", 0, 9).unwrap();
+    let digest = p.domain.statement(Kind::Grant, &grant.content(&p.domain)).digest;
+    let one = Revocation::new(&p.domain, &author, &grant.frame().unwrap()).unwrap();
+    let all = Revocation::all(&p.world(), &author).unwrap();
+    let recorded = Change::Recorded { digest: p.domain.id(b"x"), until: clock() + 100, grantee: b"somebody".to_vec() };
     {
         let store = Arc::new(Store::open(p.domain.clone(), &path).unwrap());
         let p = p.clone().with_memory(store.clone());
         let before = store.version();
-        store.apply(&p.world().revoke(author.authority(), Kind::Grant, &content, &request).unwrap()).unwrap();
+        store.apply(&p.world().revoke(&one).unwrap()).unwrap();
         assert_ne!(store.version(), before);
-        store.apply(&p.world().revoke_all(author.authority(), &all.unwrap()).unwrap()).unwrap();
+        store.apply(&p.world().revoke(&all).unwrap()).unwrap();
         store.apply(&Change::Known { authority: b"abc".to_vec() }).unwrap();
-        store.apply(&Change::Status { digest: p.domain.id(b"x"), status: Status::Recorded }).unwrap();
+        store.apply(&recorded).unwrap();
     }
     let whole = fs::read_to_string(&path).unwrap();
     assert_eq!(whole.lines().count(), 4);
@@ -369,11 +469,14 @@ fn a_store_remembers() {
         assert_eq!((store.status(&digest), store.epoch(&id)), (Status::Revoked, 1));
         assert_eq!(store.status(&p.domain.id(b"x")), Status::Recorded);
         assert_eq!(store.known(&p.domain.id(b"abc")), Some(b"abc".to_vec()));
+        assert_eq!(store.known(&p.domain.id(b"somebody")), Some(b"somebody".to_vec()));
         assert_eq!(fs::read_to_string(&path).unwrap(), whole);
     }
-    for wrong in ["revoked zz\n", "forget 00\n", "epoch 00 x\n", "revoked 00 00\n", "\n"] {
-        fs::write(&path, format!("{whole}{wrong}")).unwrap();
+    for wrong in ["revoked zz\n", "forget 00\n", "epoch 00 x\n", "revoked 00 00\n", "\n", "a part of another file"] {
+        let content = format!("{whole}{wrong}");
+        fs::write(&path, &content).unwrap();
         assert!(Store::open(p.domain.clone(), &path).is_err(), "{wrong}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), content, "it stays as it is");
     }
 }
 
@@ -388,11 +491,8 @@ fn valid_signatures_are_checked_once() {
     let modules = modules.with_key(id, cached);
     let signer = Watched::new(key(ML_DSA_44), &counters, "signatures");
     let w = World { modules: &modules, ..p.world() };
-    let proofs: Vec<_> = [b"a", b"b", b"c"]
-        .iter()
-        .map(|c| p.domain.statement(Kind::Message, *c))
-        .map(|s| (s.digest, signer.prove(&s).unwrap()))
-        .collect();
+    let proofs: Vec<_> =
+        [b"a", b"b", b"c"].iter().map(|c| message(&p, *c)).map(|s| (s.digest, signer.prove(&s).unwrap())).collect();
     let ask = |i: usize| w.verify(signer.authority(), &proofs[i].0, &proofs[i].1).is_ok();
     assert!((0..5).all(|_| ask(0)) && ask(1) && ask(0));
     assert!(ask(2) && ask(0), "the first one was forgotten and is checked again");

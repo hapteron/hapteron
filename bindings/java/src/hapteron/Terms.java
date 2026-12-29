@@ -13,7 +13,7 @@ import java.time.Instant;
  * @param since     the first second in which the stream counts
  * @param until     the last one
  * @param introduce send the author's authority along, for readers that know only its hash
- * @param answer    for the reader that asked for the stream, or null
+ * @param answer    for the reader that asked for the stream, or null. The stream uses it up, also if it cannot be opened
  */
 public record Terms(boolean anyOrder, int window, byte[] audience, byte[] label, byte[] signer, Instant since,
                     Instant until, boolean introduce, Answer answer) {

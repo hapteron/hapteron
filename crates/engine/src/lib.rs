@@ -14,6 +14,10 @@
 //!
 //! Everything can also run without a thread of its own: see [`Batcher::manual`] and [`Pool::new`]. Frames go in and come
 //! out as bytes. How they travel is up to the program.
+//!
+//! After `fork`, a child can go on to use a [`Batcher`], a [`Remote`] or a [`Pool`] of its parent. The same is true for a
+//! [`Store`], but no other thread of the parent may use it at that moment. A stream belongs to one process: only one of
+//! the two may go on with it.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -22,8 +26,12 @@ mod batcher;
 mod cache;
 mod counters;
 mod follower;
+mod hex;
+mod key_file;
+mod lines;
 mod place;
 mod pool;
+mod process;
 mod publisher;
 #[cfg(unix)]
 mod remote;
@@ -36,6 +44,7 @@ pub use batcher::{Batcher, SignLater};
 pub use cache::Cached;
 pub use counters::{Counter, Counters, Watched, watch_keys};
 pub use follower::{Follower, Received};
+pub use key_file::{SIGNATURES, open_key_file, read_key_file, write_key_file};
 pub use place::{Place, clock};
 pub use pool::Pool;
 pub use publisher::Publisher;

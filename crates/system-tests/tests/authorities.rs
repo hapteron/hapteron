@@ -86,14 +86,14 @@ fn an_algorithm_from_outside() {
     let author = lamport();
     let worker = key(ML_DSA_65);
     let t = Terms { signer: Some(worker.authority()), ..hapteron_system_tests::terms(Order::Every, 9) };
-    let (mut source, open) = Source::open(&d, &author, &t, None).unwrap();
+    let (mut source, open) = Source::open(&w, &author, &t, None).unwrap();
     let e = Expect { author: Author::Known(author.authority()), me: None, invitation: None, window: 9 };
     let mut reader = Reader::open(&w, &e, &open).unwrap();
     let mut frame = [0; 99];
     let n = source.data(b"hello", &mut frame).unwrap();
     reader.take(&w, &mut frame[..n]).unwrap();
     let batch = source.cut(true).unwrap();
-    let mut f = source.checkpoint(&batch, &worker.prove(&batch.statement()).unwrap()).unwrap();
+    let mut f = source.checkpoint(&w, &batch, &worker.prove(&batch.statement()).unwrap()).unwrap();
     let Ok(Event::Checkpoint(c)) = reader.take(&w, &mut f) else { panic!() };
     reader.settle(&w, &[c]).unwrap();
     assert_eq!(reader.proven(), 1);
@@ -156,7 +156,7 @@ fn several_signers() {
     assert_eq!(threshold(4, &all), Err(Refusal::WrongForm));
 }
 
-/// An expensive key gives its word to a cheap one for a while, and only for checkpoints.
+/// An expensive key lets a cheap one sign for it for a while, and only checkpoints.
 #[test]
 fn a_key_for_one_purpose() {
     let modules = hapteron_awslc::modules();
@@ -169,7 +169,11 @@ fn a_key_for_one_purpose() {
     let worker = || Limited::to_kind(&d, number(SHA_256), Kind::Checkpoint, boxed(key(ED25519))).unwrap();
     let worker = worker();
     let name = worker.authority().to_vec();
-    let delegate = Delegate::new(&d, &main, boxed(worker), 5, 15, 0).unwrap();
+    let office = World { modules: &modules, domain: &d, now: 10, memory: &Nothing };
+    let grant = Grant::new(&office, &main, &name, 5, 15).unwrap();
+    let other = Limited::to_kind(&d, number(SHA_256), Kind::Checkpoint, boxed(key(ED25519))).unwrap();
+    assert_eq!(Delegate::new(&grant, boxed(other)).err(), Some(Refusal::OtherKey));
+    let delegate = Delegate::new(&grant, boxed(worker)).unwrap();
     let (yes, no) = (d.statement(Kind::Checkpoint, b"c"), d.statement(Kind::Message, b"m"));
     assert_eq!(delegate.prove(&no).err(), Some(Refusal::NotAllowed));
     let proof = delegate.prove(&yes).unwrap();
@@ -190,13 +194,9 @@ fn a_key_for_one_purpose() {
     assert_eq!(w.verify_direct(main.authority(), &yes.digest, &proof), Err(Refusal::NotDirect));
 
     // after the grant was recorded, the evidence of 7,857 bytes is not needed any more
-    let content = d.grant_content(main.authority(), &name, 5, 15, 0);
-    let evidence = main.prove(&d.statement(Kind::Grant, &content)).unwrap();
-    let grantee = d.id(&name);
-    assert!(w.record(main.authority(), &grantee, 5, 16, &evidence).is_err());
-    let learned =
-        [w.record(main.authority(), &grantee, 5, 15, &evidence).unwrap(), Change::Known { authority: name.clone() }];
-    learned.iter().for_each(|c| registry.apply(&d, c));
+    assert!(w.record(&Grant { until: 16, ..grant.clone() }).is_err());
+    let learned = w.record(&grant).unwrap();
+    assert!(registry.apply(&d, &learned));
     struct Same(Vec<u8>, Vec<u8>);
     impl Signer for Same {
         fn authority(&self) -> &[u8] {
@@ -206,24 +206,25 @@ fn a_key_for_one_purpose() {
             Ok(self.1.clone())
         }
     }
-    let inner = proof[17 + 3 + name.len() + 3 + evidence.len()..].to_vec();
-    let short = Delegate::recorded(&d, main.authority(), boxed(Same(name.clone(), inner)), 5, 15);
+    let inner = proof[17 + 3 + name.len() + 3 + grant.evidence.len()..].to_vec();
+    let short = Delegate::recorded(&d, &grant, boxed(Same(name.clone(), inner))).unwrap();
     let short = short.prove(&yes).unwrap();
     assert!(proof.len() > 7900 && short.len() < 200, "{} and {}", proof.len(), short.len());
     assert_eq!(at(&registry, 10, &yes, &short), Ok(()));
-    assert_eq!(at(&Registry::new(), 10, &yes, &short), Err(Refusal::UnknownAuthority));
+    assert_eq!(at(&Registry::new(), 10, &yes, &short), Err(Refusal::NotRecorded));
 
     // the grant is revoked, and stays revoked when the registry is built again from what was stored
-    let digest = d.statement(Kind::Grant, &content).digest;
-    let request = main.prove(&d.statement(Kind::Revoke, &digest)).unwrap();
+    let request = Revocation::new(&d, &main, &grant.frame().unwrap()).unwrap();
     let w = World { modules: &modules, domain: &d, now: 10, memory: &registry };
-    let change = w.revoke(main.authority(), Kind::Grant, &content, &request).unwrap();
+    let change = w.revoke(&request).unwrap();
     registry.apply(&d, &change);
     let mut again = Registry::new();
-    [&change, &learned[0], &learned[1]].iter().for_each(|c| again.apply(&d, c));
+    assert!(again.apply(&d, &change) && !again.apply(&d, &learned), "a revocation is never undone");
     for r in [&registry, &again] {
         assert_eq!(at(r, 10, &yes, &short), Err(Refusal::Revoked));
         assert_eq!(at(r, 10, &yes, &proof), Err(Refusal::Revoked));
+        let w = World { modules: &modules, domain: &d, now: 10, memory: r };
+        assert_eq!(w.check_grant(&grant), Err(Refusal::Revoked));
     }
 }
 
@@ -317,13 +318,13 @@ fn signatures_from_somewhere_else() {
     }
 
     let offers = [(Id::Number(AES_256_GCM), Id::Number(X_WING))];
-    let i = Invitation::unsigned(&d, &modules, signer.authority(), 9, [3; 32], &offers).unwrap();
+    let i = Invitation::unsigned(&w, signer.authority(), 9, [3; 32], &offers).unwrap();
     assert!(i.frame().is_empty(), "there is nothing to send yet");
     let proof = signer.prove(&i.statement()).unwrap();
     let i = i.signed(&proof).unwrap();
     let asked = Asked::read(&d, i.frame()).unwrap();
     assert_eq!(asked.reader, Some(signer.authority()));
     assert!(asked.accept(&w).is_ok());
-    let i = Invitation::unsigned(&d, &modules, signer.authority(), 9, [3; 32], &offers).unwrap().signed(&[]).unwrap();
+    let i = Invitation::unsigned(&w, signer.authority(), 9, [3; 32], &offers).unwrap().signed(&[]).unwrap();
     assert!(Asked::read(&d, i.frame()).unwrap().accept(&w).is_err());
 }

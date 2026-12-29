@@ -9,10 +9,20 @@ implementation is asked the same questions and has to give the same answers.
 Signatures and tags are not checked here. A line lists those that are valid, each as the SHA-256 of what they cover.
 
     proof     direct digest domain now epochs statuses known valid authority message proof
+    signers   digest domain now epochs statuses known valid authority message proof
     evidence  digest domain now epochs statuses known valid authority message frame
     stream    digest domain now epochs statuses known valid authority me invitation tag frame,frame,…
 
-The answers are 1 or 0; the position or -; and one digit for each frame.
+The answers are 1 or 0; the keys that signed, with commas between them, or - if the proof is not accepted; the position
+or -; and one digit for each frame.
+
+Between the frames of a stream, the world can change for all that follow. These entries get no digit:
+
+    t5        now it is 5
+    r…        the grant or the stream with this digest is revoked
+    e…        the epoch of the authority with this hash is one higher
+
+A frame has an even number of digits, and an entry that begins with e an odd one.
 -/
 
 open Hapteron
@@ -84,19 +94,37 @@ def find (known : String) : Bytes → Option Bytes :=
   let known := pairs known
   fun a => (known.lookup a).map unhex
 
-def follow (w : World) (known : Bytes → Option Bytes) : Option Following → List Bytes → String
-  | _, [] => ""
-  | none, _ :: rest => "0" ++ follow w known none rest
-  | some s, b :: rest =>
-    match s.take w known b with
-    | none => "0" ++ follow w known (some s) rest
-    | some s => "1" ++ follow w known (some s) rest
+/-- The world after a change. A frame changes nothing. The modules look at the clock, too. -/
+def change (valid : List Bytes) (w : World) (entry : String) : Option World :=
+  let x := (entry.drop 1).toString
+  match entry.front with
+  | 't' => some { w with now := x.toNat!, mods := modules x.toNat! valid }
+  | 'r' => some { w with status := put w.status (unhex x) .revoked }
+  | 'e' =>
+    if entry.length % 2 = 1 then some { w with epoch := put w.epoch (unhex x) (w.epoch (unhex x) + 1) } else none
+  | _ => none
+
+def follow (known : Bytes → Option Bytes) (valid : List Bytes) : World → Option Following → List String → String
+  | _, _, [] => ""
+  | w, s, x :: rest =>
+    match change valid w x with
+    | some w => follow known valid w s rest
+    | none =>
+      match s.bind (·.take w known (unhex x)) with
+      | none => "0" ++ follow known valid w s rest
+      | some s => "1" ++ follow known valid w (some s) rest
 
 def answer (line : String) : String :=
   match line.splitOn " " with
   | ["proof", direct, digest, domain, now, epochs, statuses, known, valid, authority, message, proof] =>
     if judge (world digest domain now epochs statuses valid) (find known) (direct == "1") (unhex authority)
       (unhex message) (unhex proof) then "1" else "0"
+  | ["signers", digest, domain, now, epochs, statuses, known, valid, authority, message, proof] =>
+    let w := world digest domain now epochs statuses valid
+    let (a, m) := (Authority.decode (unhex authority), unhex message)
+    match readProof w (find known) depth a m (unhex proof) with
+    | none => "-"
+    | some p => if verify w depth false a m p then ",".intercalate ((signers depth a p).map (hex ·.encode)) else "-"
   | ["evidence", digest, domain, now, epochs, statuses, known, valid, authority, message, frame] =>
     match checkEvidence (world digest domain now epochs statuses valid) (find known) (unhex authority) (unhex message)
       (unhex frame) with
@@ -110,12 +138,11 @@ def answer (line : String) : String :=
       | [n] => if n == "-" then none else some (tags ((items valid).map unhex) n.toNat! false)
       | n :: _ => some (tags ((items valid).map unhex) n.toNat! true)
       | [] => none
-    match (items frames).map unhex with
+    match items frames with
     | [] => ""
     | first :: rest =>
-      match openStream w (find known) (unhex authority) me invited tag first with
-      | none => "0" ++ follow w (find known) none rest
-      | some s => "1" ++ follow w (find known) (some s) rest
+      let s := openStream w (find known) (unhex authority) me invited tag (unhex first)
+      (if s.isSome then "1" else "0") ++ follow (find known) ((items valid).map unhex) w s rest
   | _ => "?"
 
 def main (args : List String) : IO UInt32 := do

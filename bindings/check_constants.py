@@ -48,21 +48,23 @@ def python():
 def go(c):
     """Go takes the values from the header, so only the names matter."""
     text, found = (HERE / "go/hapteron.go").read_text(), {}
-    for name, kind, c_name in re.findall(r"^\t(\w+) +(Algorithm|Kind|Refused|EventKind) = C\.(HPT_\w+)$", text, re.M):
+    kinds = "Algorithm|Kind|Refused|EventKind|FrameType"
+    for name, kind, c_name in re.findall(rf"^\t(\w+) +({kinds}) = C\.(HPT_\w+)$", text, re.M):
         found[("REASON" if kind == "Refused" else "") + plain(name)] = c[group(c_name)]
     return found
 
 
 def java():
     at = "java/src/hapteron/"
-    files = {"Algorithm": "", "Kind": "KIND", "Event": "EVENT", "Refused": "REASON"}
+    files = {"Algorithm": "", "Kind": "KIND", "Event": "EVENT", "Refused": "REASON", "Header": "FRAME"}
     return {k: v for name, kind in files.items() for k, v in find(f"{at}{name}.java", kind).items()}
 
 
 def typescript():
     text = (HERE / "typescript/src/hapteron.ts").read_text()
     found = {}
-    for name, kind in {"Algorithm": "", "Kind": "KIND", "EventKind": "EVENT", "Reason": "REASON"}.items():
+    kinds = {"Algorithm": "", "Kind": "KIND", "EventKind": "EVENT", "Reason": "REASON", "FrameType": "FRAME"}
+    for name, kind in kinds.items():
         block = re.search(rf"export const {name} = \{{(.*?)\n\}} as const", text, re.S)[1]
         found |= find("", kind, r"\b([A-Z][A-Z0-9_]+): " + NUMBER, block)
     return found

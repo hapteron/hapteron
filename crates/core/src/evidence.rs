@@ -14,7 +14,8 @@ pub struct Shown<'a> {
     pub stream: Digest,
     /// What was laid down for that stream.
     pub opening: Opening<'a>,
-    /// Which message it was, counted from 0. The author cannot have said anything else at this position.
+    /// Which message it was, counted from 0. If the author signed something else at this position of the same stream as
+    /// well, then both pieces of evidence together show that it did.
     pub position: u64,
 }
 

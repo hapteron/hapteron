@@ -4,10 +4,7 @@ package hapteron
 // #include <stdint.h>
 import "C"
 
-import (
-	"runtime/cgo"
-	"unsafe"
-)
+import "runtime/cgo"
 
 // hapteronCheck is what the library calls for an algorithm from [Place.WithSignature].
 //
@@ -19,7 +16,6 @@ func hapteronCheck(context C.uintptr_t, key *C.uint8_t, keyLength C.size_t, dige
 			answer = 0
 		}
 	}()
-	copied := func(p *C.uint8_t, n C.size_t) []byte { return C.GoBytes(unsafe.Pointer(p), C.int(n)) }
 	check := cgo.Handle(context).Value().(func(public, digest, signature []byte) bool)
 	if check(copied(key, keyLength), copied(digest, digestLength), copied(signature, signatureLength)) {
 		return 1

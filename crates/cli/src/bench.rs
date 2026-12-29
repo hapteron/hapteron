@@ -8,9 +8,9 @@ use std::{
 };
 
 use hapteron::{numbers::*, *};
-use hapteron_engine::{Batcher, Cached, Counters, Place, Publisher, Watched};
+use hapteron_engine::{Batcher, Cached, Counters, Place, Publisher, SIGNATURES, Watched};
 
-use crate::{SIGNATURES, domain, modules, signer};
+use crate::{domain, modules, signer};
 
 const MESSAGE: usize = 100;
 
@@ -61,16 +61,15 @@ struct Pair {
     reader: Reader,
 }
 
-fn pair(m: &Modules, d: &Domain, author: &Native, seal: Option<i32>, order: Order, window: u32) -> Pair {
+fn pair(w: &World<'_>, author: &Native, seal: Option<i32>, order: Order, window: u32) -> Pair {
     let me = key(ED25519);
-    let w = World { modules: m, domain: d, now: 0, memory: &Nothing };
     let offers = seal.map(|s| (Id::Number(s), Id::Number(X_WING)));
-    let i = Invitation::new(d, m, Some(&me), 9, hapteron_awslc::random(), offers.as_slice()).expect("an invitation");
-    let answer = Asked::read(d, i.frame()).and_then(|a| a.accept(&w)).expect("an answer");
+    let i = Invitation::new(w, Some(&me), 9, hapteron_awslc::random(), offers.as_slice()).expect("an invitation");
+    let answer = Asked::read(w.domain, i.frame()).and_then(|a| a.accept(w)).expect("an answer");
     let t = Terms { order, window, ..Terms::until(9, hapteron_awslc::random()) };
-    let (source, open) = Source::open(d, author, &t, Some(answer)).expect("a stream");
+    let (source, open) = Source::open(w, author, &t, Some(answer)).expect("a stream");
     let e = Expect { me: Some(me.authority()), invitation: Some(&i), window, ..Expect::of(author.authority()) };
-    Pair { reader: Reader::open(&w, &e, &open).expect("a reader"), source }
+    Pair { reader: Reader::open(w, &e, &open).expect("a reader"), source }
 }
 
 /// One message, compared with a signature for each message.
@@ -102,7 +101,7 @@ pub fn messages() {
         ("for everybody, any order", None, Order::Any, 1000),
     ];
     for (name, seal, order, window) in kinds {
-        let mut p = pair(&m, &d, &author, seal, order, window);
+        let mut p = pair(&w, &author, seal, order, window);
         const N: usize = 1000;
         let rounds = 60;
         let (mut send, mut read, mut bytes) = (Vec::new(), Vec::new(), 0);
@@ -122,7 +121,7 @@ pub fn messages() {
             if window > 0 {
                 let batch = p.source.cut(false).expect("a batch");
                 let proof = author.prove(&batch.statement()).expect("a signature");
-                checkpoint = Some(p.source.checkpoint(&batch, &proof).expect("a frame"));
+                checkpoint = Some(p.source.checkpoint(&w, &batch, &proof).expect("a frame"));
                 if holds {
                     for (i, (f, n)) in frames.iter_mut().zip(&mut lengths).enumerate() {
                         *n = batch.data(batch.first() + i as u64, &message, f).expect("room");
@@ -164,13 +163,13 @@ pub fn load() {
         "{:>14}{:>14}{:>16}{:>16}{:>14}{:>14}",
         "messages/s", "signatures/s", "messages each", "extra bytes", "delay p50", "delay p99"
     );
-    let d = domain("bench");
+    let place = Place::new(modules(), domain("bench")).with_clock(|| 5);
     for rate in [100u64, 1_000, 10_000, 100_000, 1_000_000, 5_000_000] {
         let counters = Counters::new();
         let inner = Watched::new(key(ML_DSA_65), &counters, "signatures");
-        let signer = Arc::new(Batcher::new(d.clone(), inner, 1000));
+        let signer = Arc::new(Batcher::new(place.domain.clone(), inner, 1000));
         let t = Terms { window: 1 << 20, ..Terms::until(9, hapteron_awslc::random()) };
-        let (mut p, _) = Publisher::open(&d, &*signer, signer.clone(), &t, None).expect("a stream");
+        let (mut p, _) = Publisher::open(place.clone(), &*signer, signer.clone(), &t, None).expect("a stream");
         let mut sent = Vec::with_capacity(rate as usize);
         let (mut delays, mut covered, mut bytes) = (Vec::with_capacity(rate as usize), 0usize, 0usize);
         let start = Instant::now();
@@ -255,32 +254,25 @@ pub fn sharing() {
 /// Requests that stand alone, where every one has to bring its proof.
 pub fn requests() {
     let place = Place::new(modules(), domain("bench")).with_clock(|| 5);
-    let (d, id) = (&place.domain, Id::Number(ML_DSA_65));
+    let (w, d, id) = (place.world(), &place.domain, Id::Number(ML_DSA_65));
     let statement = d.statement(Kind::Message, b"GET /");
     println!(
-        "A request that stands alone. The main key is ML-DSA-65. It gave its word to an Ed25519 key for a while.\n"
+        "A request that stands alone. The main key is ML-DSA-65. It has let an Ed25519 key sign for it for a while.\n"
     );
     println!("{:<58}{:>10}{:>18}", "", "check", "bytes of proof");
-    let main = key(ML_DSA_65);
-    let (content, name, inner) = {
-        let worker = key(ED25519);
-        let name = worker.authority().to_vec();
-        (d.grant_content(main.authority(), &name, 0, 9, 0), name, worker)
-    };
-    let evidence = main.prove(&d.statement(Kind::Grant, &content)).expect("a signature");
+    let (main, worker) = (key(ML_DSA_65), key(ED25519));
+    let grant = Grant::new(&w, &main, worker.authority(), 0, 9).expect("a grant");
     let mut registry = Registry::new();
-    let change = place.world().record(main.authority(), &d.id(&name), 0, 9, &evidence).expect("a grant");
-    registry.apply(d, &change);
-    registry.apply(d, &Change::Known { authority: name });
+    registry.apply(d, &w.record(&grant).expect("a valid grant"));
     let hash = place.modules.hash(Id::Number(SHA_256)).expect("known").clone();
     let cached =
         Cached::new(place.modules.key(id).expect("known").clone(), hash, 1000, Counters::new().counter("hits"));
     let with_cache = (*place.modules).clone().with_key(id, cached);
 
     let direct = main.prove(&statement).expect("a signature");
-    let proof = inner.prove(&statement).expect("a signature");
-    let short = proofs::recorded(&d.id(inner.authority()), 0, 9, &proof);
-    let long = proofs::granted(inner.authority(), 0, 9, &evidence, &proof).expect("a proof");
+    let proof = worker.prove(&statement).expect("a signature");
+    let short = proofs::recorded(&d.id(worker.authority()), 0, 9, &proof);
+    let long = proofs::granted(&grant, &proof).expect("a proof");
     let cases = [
         ("signed with ML-DSA-65", &place.modules as &Modules, &Nothing as &dyn Memory, &direct),
         ("signed with Ed25519, the grant is shown every time", &place.modules, &Nothing, &long),
@@ -288,7 +280,7 @@ pub fn requests() {
         ("the same, but the grant was recorded before", &place.modules, &registry, &short),
     ];
     for (name, modules, memory, proof) in cases {
-        let w = World { modules, memory, ..place.world() };
+        let w = World { modules, memory, ..w };
         let t = time(|| assert!(w.verify(main.authority(), &statement.digest, proof).is_ok()));
         println!("{name:<58}{:>10}{:>18}", micro(t), proof.len());
     }

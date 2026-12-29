@@ -1,6 +1,6 @@
 use getrandom::SysRng;
 use hapteron::{Id, Key, Native, Refusal, Secret, numbers::*};
-use ml_dsa::{ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, VerifyingKey};
+use ml_dsa::{B32, ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, VerifyingKey};
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use slh_dsa::Sha2_128s;
 
@@ -80,13 +80,16 @@ pub fn generate(id: i32) -> Option<Secret> {
     }
 }
 
-fn ml_dsa_signer<P: MlDsaParams + 'static>(id: Id<'_>, seed: &[u8]) -> Option<Result<Native, Refusal>>
+/// This needs up to 230 KB on the stack. As a part of [`signer`], all other algorithms would need as much, and a thread has only
+/// 128 KB with musl, the C library of Alpine.
+#[inline(never)]
+fn ml_dsa_signer<P: MlDsaParams + 'static>(id: Id<'_>, seed: &B32) -> Result<Native, Refusal>
 where
     ExpandedSigningKey<P>: Send + Sync,
 {
-    let key = ExpandedSigningKey::<P>::from_seed(seed.try_into().ok()?);
+    let key = ExpandedSigningKey::<P>::from_seed(seed);
     let public = key.verifying_key().encode();
-    Some(Native::new(id, &public, move |m| Some(key.sign_randomized(m, &[], &mut SysRng).ok()?.encode().to_vec())))
+    Native::new(id, &public, move |m| Some(key.sign_randomized(m, &[], &mut SysRng).ok()?.encode().to_vec()))
 }
 
 /// A signer with a new private key that nobody else ever sees. It is gone when the program ends.
@@ -96,11 +99,11 @@ pub fn new_key(id: i32) -> Option<Native> {
 
 /// Something that signs with a private key from [`generate`].
 pub fn signer(id: i32, private: &[u8]) -> Option<Native> {
-    let name = Id::Number(id);
+    let (name, seed) = (Id::Number(id), || private.try_into().ok());
     match id {
-        ML_DSA_44 => ml_dsa_signer::<MlDsa44>(name, private)?,
-        ML_DSA_65 => ml_dsa_signer::<MlDsa65>(name, private)?,
-        ML_DSA_87 => ml_dsa_signer::<MlDsa87>(name, private)?,
+        ML_DSA_44 => ml_dsa_signer::<MlDsa44>(name, seed()?),
+        ML_DSA_65 => ml_dsa_signer::<MlDsa65>(name, seed()?),
+        ML_DSA_87 => ml_dsa_signer::<MlDsa87>(name, seed()?),
         SLH_DSA_SHA2_128S => {
             let key = slh_dsa::SigningKey::<Sha2_128s>::try_from(private).ok()?;
             let public = slh_dsa::signature::Keypair::verifying_key(&key).to_bytes();

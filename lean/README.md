@@ -20,10 +20,12 @@ lake exe judge FILE   # answers questions with the functions that the theorems a
 | `Isolation` | What stays safe when an algorithm breaks | `no_impersonation`, `both_need_one`, `either_needs_both` |
 | `Modules` | Adding and retiring algorithms | `verify_agree`, `verify_set`, `retired` |
 | `Statements` | What is signed cannot be read as something else | `Domain.kinds_apart`, `Domain.domains_apart` |
-| `Registry` | Recording and revoking grants | `recorded_was_given`, `revoked_forever`, `refused_after_revoke` |
+| `Registry` | Recording and revoking grants | `recorded_was_given`, `refused_after_revoke`, `refused_after_revokeAll` |
+| `Signers` | Who signed | `signers_signed`, `somebody_signed` |
 | `Standard` | The usual algorithms, restrictions and lists | `beginsWith_sound`, `every_listed`, `only_listed` |
-| `Stream` | Streams, checkpoints and evidence | `one_history`, `evidence_sound`, `Window.at_most_once` |
-| `Wire`, `Frames` | Every byte of a proof and of a frame | `judge_sound` |
+| `Stream` | Streams, checkpoints and evidence | `one_history`, `evidence_sound`, `Reader.one_missing` |
+| `Wire` | Every byte of a proof | `judge_sound` |
+| `Frames` | Every byte of a frame, and what a reader does with it | `Followed.at_most_once`, `Following.ends_with_grant` |
 | `Digests` | Hash functions that run, for comparisons | |
 
 [`Audit.lean`](Audit.lean) lists the main results. [`Judge.lean`](Judge.lean) is the program that answers questions, and

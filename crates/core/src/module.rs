@@ -91,6 +91,16 @@ pub trait Hash: Send + Sync {
     fn width(&self) -> usize;
     /// Hash the parts one after another, as if they were one byte string. `out` has [`width`](Hash::width) bytes.
     fn run(&self, parts: &[&[u8]], out: &mut [u8]);
+    /// The same for something that arrives in pieces.
+    fn start(&self) -> Box<dyn Hashing>;
+}
+
+/// A hash that is not finished.
+pub trait Hashing: Send {
+    /// What comes next.
+    fn add(&mut self, piece: &[u8]);
+    /// `out` has [`width`](Hash::width) bytes.
+    fn finish(self: Box<Self>, out: &mut [u8]);
 }
 
 /// A way to check that the holder of a key authorised a message: usually a signature algorithm.

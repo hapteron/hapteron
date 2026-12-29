@@ -1,24 +1,34 @@
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
-use crate::{Digest, Domain, Kind, Memory, Refusal, Status, World};
+use crate::{Digest, Domain, Memory, Status};
 
 /// Something to remember. It counts only after it was applied to the memory, for example with [`Registry::apply`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use = "this counts only after it was applied"]
 pub enum Change {
-    /// An authority ended everything that it had signed before.
+    /// An authority ended all grants and streams of the epochs before this one.
     Epoch {
         /// Its hash.
         authority: Digest,
         /// The new epoch.
         epoch: u64,
     },
-    /// A grant was recorded, or a grant or a stream was revoked.
-    Status {
+    /// The evidence of a grant was checked. The grantee may now be named by its hash.
+    Recorded {
+        /// The digest of the grant.
+        digest: Digest,
+        /// The last second in which it counts.
+        until: u64,
+        /// The authority that got the grant, in full.
+        grantee: Vec<u8>,
+    },
+    /// A grant or a stream is over.
+    Revoked {
         /// The digest of the statement.
         digest: Digest,
-        /// What it is now.
-        status: Status,
     },
     /// An authority that others may now name by its hash.
     Known {
@@ -27,55 +37,16 @@ pub enum Change {
     },
 }
 
-/// Requests to change what is remembered. Only the authority itself can do that, not one that it gave its word to. These
-/// functions check the request and say what has to be remembered. They change nothing themselves.
-impl World<'_> {
-    /// `grantor` gave its word to the authority with the hash `grantee`. From then on the evidence need not be shown again.
-    pub fn record(
-        &self,
-        grantor: &[u8],
-        grantee: &[u8],
-        since: u64,
-        until: u64,
-        evidence: &[u8],
-    ) -> Result<Change, Refusal> {
-        let id = self.domain.id(grantor);
-        let digest = self.domain.grant(&id, grantee, since, until, self.memory.epoch(&id));
-        if self.memory.status(&digest) == Status::Revoked {
-            return Err(Refusal::Revoked);
-        }
-        self.verify_direct(grantor, &digest, evidence)?;
-        Ok(Change::Status { digest, status: Status::Recorded })
-    }
-
-    /// End a grant or a stream for good. `kind` and `content` are those of the statement that `author` signed, and
-    /// `evidence` is its proof for the statement [`Kind::Revoke`] with the digest of that statement as its content.
-    pub fn revoke(&self, author: &[u8], kind: Kind, content: &[u8], evidence: &[u8]) -> Result<Change, Refusal> {
-        if !content.starts_with(&self.domain.id(author)) {
-            return Err(Refusal::OtherAuthor);
-        }
-        let digest = self.domain.statement(kind, content).digest;
-        self.verify_direct(author, &self.domain.statement(Kind::Revoke, &digest).digest, evidence)?;
-        Ok(Change::Status { digest, status: Status::Revoked })
-    }
-
-    /// End every grant and every stream that `author` signed so far. `evidence` is its proof for the statement
-    /// [`Kind::RevokeAll`] with the content from [`Domain::revoke_all_content`].
-    pub fn revoke_all(&self, author: &[u8], evidence: &[u8]) -> Result<Change, Refusal> {
-        let authority = self.domain.id(author);
-        let epoch = self.memory.epoch(&authority);
-        let request = self.domain.revoke_all_content(author, epoch);
-        self.verify_direct(author, &self.domain.statement(Kind::RevokeAll, &request).digest, evidence)?;
-        Ok(Change::Epoch { authority, epoch: epoch.checked_add(1).ok_or(Refusal::TooLong)? })
-    }
-}
-
 /// Remembers grants and revocations, in memory.
 #[derive(Clone, Default)]
 pub struct Registry {
     epochs: BTreeMap<Digest, u64>,
-    statuses: BTreeMap<Digest, Status>,
+    revoked: BTreeSet<Digest>,
+    /// The end of each recorded grant, and the hash of its grantee.
+    recorded: BTreeMap<Digest, (u64, Digest)>,
     known: BTreeMap<Digest, Vec<u8>>,
+    /// The grantees of the recorded grants, and how many grants each of them has.
+    grantees: BTreeMap<Digest, (Vec<u8>, usize)>,
     version: u64,
 }
 
@@ -85,26 +56,72 @@ impl Registry {
         Self::default()
     }
 
-    /// Remember something. A revocation is never undone, and an epoch never goes back, so it does not matter if changes
-    /// arrive twice or in another order.
-    pub fn apply(&mut self, domain: &Domain, change: &Change) {
+    /// Remember something, and say whether it was new. A revocation is never undone, and an epoch never goes back, so
+    /// it does not matter if changes arrive twice or in another order.
+    pub fn apply(&mut self, domain: &Domain, change: &Change) -> bool {
         match change {
             Change::Epoch { authority, epoch } => {
-                let e = self.epochs.entry(*authority).or_default();
-                *e = (*e).max(*epoch);
-            }
-            Change::Status { digest, status } => {
-                let s = self.statuses.entry(*digest).or_default();
-                if *s != Status::Revoked {
-                    *s = *status;
+                if self.epoch(authority) >= *epoch {
+                    return false;
                 }
+                self.epochs.insert(*authority, *epoch);
+                self.version += 1;
+            }
+            Change::Revoked { digest } => {
+                if !self.revoked.insert(*digest) {
+                    return false;
+                }
+                self.drop_grant(digest);
+                self.version += 1;
+            }
+            Change::Recorded { digest, until, grantee } => {
+                if self.status(digest) != Status::Unknown {
+                    return false;
+                }
+                let id = domain.id(grantee);
+                self.recorded.insert(*digest, (*until, id));
+                self.grantees.entry(id).or_insert_with(|| (grantee.clone(), 0)).1 += 1;
             }
             Change::Known { authority } => {
-                self.known.insert(domain.id(authority), authority.clone());
-                return;
+                return self.known.insert(domain.id(authority), authority.clone()).is_none();
             }
         }
-        self.version += 1;
+        true
+    }
+
+    /// Forget the grants that ended before this second, and say how many there were. They do not count any more, so
+    /// this changes no answer. Revocations and epochs are never forgotten.
+    pub fn drop_ended(&mut self, now: u64) -> usize {
+        let ended: Vec<Digest> = self.recorded.iter().filter(|(_, (until, _))| *until < now).map(|(d, _)| *d).collect();
+        ended.iter().for_each(|d| self.drop_grant(d));
+        ended.len()
+    }
+
+    fn drop_grant(&mut self, digest: &Digest) {
+        let Some((_, id)) = self.recorded.remove(digest) else { return };
+        if let Some((_, grants)) = self.grantees.get_mut(&id) {
+            *grants -= 1;
+            if *grants == 0 {
+                self.grantees.remove(&id);
+            }
+        }
+    }
+
+    /// How many grants are recorded.
+    pub fn grants(&self) -> usize {
+        self.recorded.len()
+    }
+
+    /// Everything that is remembered. Applied to an empty registry, it makes the same one again.
+    pub fn changes(&self) -> impl Iterator<Item = Change> + '_ {
+        let epochs = self.epochs.iter().map(|(a, e)| Change::Epoch { authority: *a, epoch: *e });
+        let revoked = self.revoked.iter().map(|d| Change::Revoked { digest: *d });
+        let known = self.known.values().map(|a| Change::Known { authority: a.clone() });
+        let recorded = self.recorded.iter().filter_map(|(digest, (until, id))| {
+            let grantee = self.grantees.get(id)?.0.clone();
+            Some(Change::Recorded { digest: *digest, until: *until, grantee })
+        });
+        epochs.chain(revoked).chain(known).chain(recorded)
     }
 }
 
@@ -113,10 +130,18 @@ impl Memory for Registry {
         Digest::new(authority).ok().and_then(|a| self.epochs.get(&a).copied()).unwrap_or(0)
     }
     fn status(&self, digest: &[u8]) -> Status {
-        Digest::new(digest).ok().and_then(|d| self.statuses.get(&d).copied()).unwrap_or_default()
+        let Ok(d) = Digest::new(digest) else { return Status::Unknown };
+        if self.revoked.contains(&d) {
+            Status::Revoked
+        } else if self.recorded.contains_key(&d) {
+            Status::Recorded
+        } else {
+            Status::Unknown
+        }
     }
     fn known(&self, id: &[u8]) -> Option<Vec<u8>> {
-        Digest::new(id).ok().and_then(|i| self.known.get(&i).cloned())
+        let id = Digest::new(id).ok()?;
+        self.known.get(&id).or_else(|| self.grantees.get(&id).map(|(a, _)| a)).cloned()
     }
     fn version(&self) -> Option<u64> {
         Some(self.version)

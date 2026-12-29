@@ -1,10 +1,11 @@
-//! What the bytes of authorities, proofs and frames mean, for people.
+//! What the bytes of authorities and frames mean, for people.
 
 use std::fmt::Write as _;
 
-use hapteron::{Cut, Header, Id, Refusal, Type, numbers::*};
+use hapteron::{Cut, Grant, Header, Id, Kind, Refusal, Revocation, Type, numbers::*};
+use hapteron_engine::SIGNATURES;
 
-use crate::{SIGNATURES, hex};
+use crate::{domain, hex};
 
 const OTHERS: [(&str, i32); 12] = [
     ("SHA-256", SHA_256),
@@ -40,13 +41,46 @@ fn short(b: &[u8]) -> String {
     }
 }
 
-/// An authority, one line for each part.
-pub fn authority(a: &[u8]) -> String {
-    let mut out = String::new();
-    if part(a, 0, &mut out).is_err() {
-        out = format!("not an authority: {}\n", short(a));
+/// A number of seconds since 1970.
+pub fn time(seconds: u64) -> String {
+    if seconds == u64::MAX {
+        return "the end of time".into();
     }
-    out
+    // The years of this calculation begin in March, so that February with its leap day comes last.
+    let (days, rest) = (seconds / 86_400 + 719_468, seconds % 86_400);
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let (day, month) = (day - (153 * month + 2) / 5 + 1, if month < 10 { month + 3 } else { month - 9 });
+    let year = era * 400 + year + u64::from(month < 3);
+    format!("{year}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC", rest / 3600, rest / 60 % 60, rest % 60)
+}
+
+/// The hash of an authority. It is the same in every domain with SHA-256.
+fn id(authority: &[u8]) -> String {
+    hex(&domain("").id(authority))
+}
+
+/// The key that signed something, in one line.
+pub fn signer(authority: &[u8]) -> String {
+    let mut a = Cut::new(authority);
+    match a.number(1).and_then(|_| Id::read(&mut a)) {
+        Ok(algorithm) => format!("{} key with the id {}", name(algorithm), id(authority)),
+        Err(_) => format!("authority with the id {}", id(authority)),
+    }
+}
+
+/// An authority, one line for each part, and its id. `None` if these bytes are something else.
+pub fn authority(a: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    part(a, 0, &mut out).ok()?;
+    Some(format!("{out}id {}\n", id(a)))
+}
+
+/// The same inside of a frame, where the bytes can be anything.
+fn inside(a: &[u8]) -> String {
+    authority(a).unwrap_or_else(|| format!("something that is not an authority: {}\n", short(a)))
 }
 
 fn part(a: &[u8], depth: usize, out: &mut String) -> Result<(), Refusal> {
@@ -70,12 +104,25 @@ fn part(a: &[u8], depth: usize, out: &mut String) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// A frame.
-pub fn frame(f: &[u8]) -> Result<String, Refusal> {
-    let head = Header::read(f)?.ok_or(Refusal::Malformed)?;
-    if head.length as usize != f.len() {
-        return Err(Refusal::Malformed);
+/// What a file contains: frames one after another, or an authority.
+pub fn file(b: &[u8]) -> String {
+    let (mut out, mut rest) = (String::new(), b);
+    while let Ok(Some(head)) = Header::read(rest)
+        && let Some((one, others)) = rest.split_at_checked(head.length as usize)
+        && let Ok(text) = frame(one)
+    {
+        out += &text;
+        rest = others;
     }
+    match (rest.len(), b.len()) {
+        (0, 1..) => out,
+        (n, all) if n < all => format!("{out}{n} more bytes, which are not a frame\n"),
+        _ => inside(b),
+    }
+}
+
+fn frame(f: &[u8]) -> Result<String, Refusal> {
+    let head = Header::read(f)?.ok_or(Refusal::Malformed)?;
     let mut b = Cut::new(&f[hapteron::HEAD..]);
     let mut out = String::new();
     let stream = |b: &mut Cut<'_>| b.take(8).map(hex);
@@ -83,9 +130,9 @@ pub fn frame(f: &[u8]) -> Result<String, Refusal> {
         Type::Invite => {
             let mut c = Cut::new(b.sized()?);
             let (nonce, until, reader) = (c.take(32)?, c.number(8)?, c.sized()?);
-            let _ = writeln!(out, "an invitation, {} bytes, number {}, until {until}", f.len(), short(nonce));
+            let _ = writeln!(out, "an invitation, {} bytes, number {}, until {}", f.len(), short(nonce), time(until));
             if !reader.is_empty() {
-                let _ = write!(out, "from {}", authority(reader));
+                let _ = write!(out, "from {}", inside(reader));
             }
             for _ in 0..c.number(1)? {
                 let (seal, agreement, share) = (Id::read(&mut c)?, Id::read(&mut c)?, c.sized()?);
@@ -97,7 +144,7 @@ pub fn frame(f: &[u8]) -> Result<String, Refusal> {
             let (fields, author) = (b.sized()?, b.sized()?);
             let _ = writeln!(out, "a stream is opened, {} bytes, of which {} are terms", f.len(), fields.len());
             if !author.is_empty() {
-                let _ = write!(out, "by {}", authority(author));
+                let _ = write!(out, "by {}", inside(author));
             }
             writeln!(out, "proof: {} bytes", b.rest().len())
         }
@@ -115,6 +162,33 @@ pub fn frame(f: &[u8]) -> Result<String, Refusal> {
             let _ = writeln!(out, "evidence, {} bytes, of which {} are terms", f.len(), fields.len());
             writeln!(out, "from a checkpoint for {count} messages from {first}")
         }
+        Type::Grant => {
+            let g = Grant::read(f)?;
+            let _ = writeln!(out, "a grant, {} bytes, from {} until {}", f.len(), time(g.since), time(g.until));
+            let _ = write!(out, "by {}to {}", inside(&g.grantor), inside(&g.grantee));
+            writeln!(out, "epoch {}, proof: {} bytes", g.epoch, g.evidence.len())
+        }
+        Type::Revocation => {
+            let r = Revocation::read(f)?;
+            let _ = write!(out, "a revocation, {} bytes\nby {}", f.len(), inside(&r.author));
+            let _ = writeln!(out, "{}", ends(&r)?);
+            writeln!(out, "proof: {} bytes", r.evidence.len())
+        }
     };
     Ok(out)
+}
+
+/// What ends with a revocation. The hashes in it are taken to be SHA-256.
+fn ends(r: &Revocation) -> Result<String, Refusal> {
+    let mut c = Cut::new(&r.content);
+    c.take(32)?;
+    Ok(match r.kind {
+        Kind::RevokeAll => format!("ends all grants and streams of epoch {} and before", c.number(8)?),
+        Kind::Grant => {
+            let (grantee, _, until) = (c.take(32)?, c.number(8)?, c.number(8)?);
+            format!("ends the grant to the authority with the id {} until {}", hex(grantee), time(until))
+        }
+        Kind::Open => "ends a stream".into(),
+        kind => format!("ends a statement of kind {}", kind as u8),
+    })
 }

@@ -1,4 +1,4 @@
-//! What `hapteron` and `hapterond` share: names of algorithms, and files with keys.
+//! What `hapteron` and `hapterond` share: names, and where private keys come from.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -6,23 +6,11 @@
 pub mod bench;
 pub mod show;
 
-use std::{fs, io, path::Path};
-
-use hapteron::{Domain, Id, Kind, Modules, Native, Signer, numbers::*};
-use hapteron_engine::Remote;
+use hapteron::{Domain, Id, Kind, Modules, Native, Refusal, Signer, Statement, numbers::*};
+use hapteron_engine::{Remote, SIGNATURES, open_key_file, write_key_file};
 
 /// Any error, as a text for people.
 pub type Failure = Box<dyn std::error::Error>;
-
-/// The signature algorithms and their names.
-pub const SIGNATURES: [(&str, i32); 6] = [
-    ("ml-dsa-44", ML_DSA_44),
-    ("ml-dsa-65", ML_DSA_65),
-    ("ml-dsa-87", ML_DSA_87),
-    ("slh-dsa-sha2-128s", SLH_DSA_SHA2_128S),
-    ("ed25519", ED25519),
-    ("p-256", P256),
-];
 
 /// The kinds of statements and their names.
 pub const KINDS: [(&str, Kind); 8] = [
@@ -64,37 +52,48 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Make a private key and write it to a new file that only this user can read. The result is its authority.
-pub fn make_key(algorithm: &str, path: &Path) -> Result<Vec<u8>, Failure> {
-    let (name, id) = SIGNATURES.iter().find(|(n, _)| *n == algorithm).ok_or("there is no such algorithm")?;
+pub fn make_key(algorithm: &str, path: &str) -> Result<Vec<u8>, Failure> {
+    let known = SIGNATURES.iter().find(|(n, _)| *n == algorithm);
+    let (_, id) = known.ok_or_else(|| format!("there is no algorithm {algorithm}"))?;
     let private = hapteron_rustcrypto::generate(*id).ok_or("no key could be made")?;
     let authority = signer(*id, &private).ok_or("no key could be made")?.authority().to_vec();
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let text = format!("# A private key for hapteron. Whoever has it can sign.\n{name} {}\n", hex(&private));
-    io::Write::write_all(&mut options.open(path)?, text.as_bytes())?;
+    write_key_file(path, *id, &private)?;
     Ok(authority)
 }
 
-/// Read a private key from a file.
-pub fn read_key(path: &Path) -> Result<Native, Failure> {
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::mode(&fs::metadata(path)?) & 0o077 != 0 {
-        return Err(format!("others can read {}: use chmod 600", path.display()).into());
-    }
-    let text = fs::read_to_string(path)?;
-    let line = text.lines().find(|l| !l.starts_with('#') && !l.trim().is_empty());
-    let (name, private) = line.and_then(|l| l.split_once(' ')).ok_or("this is not a private key")?;
-    let (_, id) = SIGNATURES.iter().find(|(n, _)| *n == name).ok_or("there is no such algorithm")?;
-    let private = hapteron::Secret::new(unhex(private).ok_or("this is not a private key")?);
-    signer(*id, &private).ok_or_else(|| "this is not a private key".into())
+/// Read a private key from a file. The number is that of its algorithm.
+pub fn read_key(path: &str) -> Result<(i32, Native), Failure> {
+    let (id, private) = open_key_file(path)?;
+    Ok((id, signer(id, &private).ok_or_else(|| format!("{path}: {}", Refusal::BadKey))?))
 }
 
-/// A signer from a file, or from a server if the name looks like `SOCKET#NAME`.
-pub fn find_signer(name: &str) -> Result<Box<dyn Signer>, Failure> {
-    if let Some((socket, key)) = name.split_once('#') {
-        return Ok(Box::new(Remote::new(socket, key)?));
+/// A private key, or access to one.
+pub enum Found {
+    /// It is in this process.
+    Here(Native),
+    /// A `hapterond` keeps it, and has to see everything that it signs.
+    There(Remote),
+}
+
+impl Signer for Found {
+    fn authority(&self) -> &[u8] {
+        match self {
+            Found::Here(k) => k.authority(),
+            Found::There(k) => Signer::authority(k),
+        }
     }
-    Ok(Box::new(read_key(Path::new(name))?))
+    fn prove(&self, statement: &Statement<'_>) -> Result<Vec<u8>, Refusal> {
+        match self {
+            Found::Here(k) => k.prove(statement),
+            Found::There(k) => k.prove(statement),
+        }
+    }
+}
+
+/// The key in a file, or the one that a server keeps if the name looks like `SOCKET#NAME`.
+pub fn find_key(name: &str) -> Result<Found, Failure> {
+    if let Some((socket, key)) = name.split_once('#') {
+        return Ok(Found::There(Remote::new(socket, key)?));
+    }
+    Ok(Found::Here(read_key(name)?.1))
 }

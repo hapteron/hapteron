@@ -10,8 +10,8 @@ use std::{
 };
 
 use hapteron::{
-    Agreement, Author, BEFORE, Cut, Domain, Event, Expect, Hash, Id, Invitation, Key, Limit, Memory, Modules, Moment,
-    Reader, Refusal, Seal, Sealing, Secret, Signer, Statement, Status, World, numbers,
+    Agreement, Author, BEFORE, Cut, Domain, Event, Expect, Hash, Hashing, Id, Invitation, Key, Limit, Memory, Modules,
+    Moment, Reader, Refusal, Seal, Sealing, Secret, Signer, Statement, Status, World, numbers,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -47,6 +47,9 @@ impl Hash for Test {
                 out[32..].copy_from_slice(&sha(&[&[&[1][..]], parts].concat())[..16]);
             }
         }
+    }
+    fn start(&self) -> Box<dyn Hashing> {
+        unreachable!("no question has pieces")
     }
 }
 
@@ -140,6 +143,10 @@ impl Signer for Me {
     }
 }
 
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 fn unhex(s: &str) -> Vec<u8> {
     let digit = |c: u8| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
     if s == "-" { Vec::new() } else { s.as_bytes().chunks(2).map(|c| digit(c[0]) << 4 | digit(c[1])).collect() }
@@ -157,6 +164,7 @@ struct Listing {
     epochs: HashMap<Vec<u8>, u64>,
     statuses: HashMap<Vec<u8>, Status>,
     known: HashMap<Vec<u8>, Vec<u8>>,
+    version: u64,
 }
 
 impl Memory for Listing {
@@ -168,6 +176,9 @@ impl Memory for Listing {
     }
     fn known(&self, id: &[u8]) -> Option<Vec<u8>> {
         self.known.get(id).cloned()
+    }
+    fn version(&self) -> Option<u64> {
+        Some(self.version)
     }
 }
 
@@ -207,6 +218,7 @@ impl Place {
                 epochs: pairs(epochs).map(|(k, v)| (k, v.parse().expect("an epoch"))).collect(),
                 statuses: pairs(statuses).map(|(k, v)| (k, status(v))).collect(),
                 known: pairs(known).map(|(k, v)| (k, unhex(v))).collect(),
+                version: 0,
             },
             modules,
             valid,
@@ -228,6 +240,8 @@ fn stream(mut p: Place, authority: &[u8], me: &str, invitation: &str, tag: &str,
         p.modules = p.modules.with_seal(Id::Name(b"tag"), tags).with_agreement(Id::Name(b"fixed"), Fixed);
     }
     let me = (me != "-").then(|| Me(unhex(me)));
+    // An invitation that has ended cannot be made any more, but whether it has does not matter to a reader.
+    let begin = World { now: 0, ..p.world() };
     let invitation = (invitation != "-").then(|| {
         let content = unhex(invitation);
         let mut c = Cut::new(&content);
@@ -236,11 +250,10 @@ fn stream(mut p: Place, authority: &[u8], me: &str, invitation: &str, tag: &str,
         let offers = [(Id::Name(b"tag"), Id::Name(b"fixed"))];
         let offers = &offers[..c.number(1).unwrap() as usize];
         let reader = (!reader.is_empty()).then_some(Me(reader));
-        let i = Invitation::new(&p.domain, &p.modules, reader.as_ref().map(|r| r as _), until, nonce, offers).unwrap();
+        let i = Invitation::new(&begin, reader.as_ref().map(|r| r as _), until, nonce, offers).unwrap();
         assert_eq!(*i.digest(), p.domain.statement(hapteron::Kind::Invite, &content).digest);
         i
     });
-    let world = p.world();
     let expect = Expect {
         author: Author::Known(authority),
         me: me.as_ref().map(|m| &m.0[..]),
@@ -249,9 +262,21 @@ fn stream(mut p: Place, authority: &[u8], me: &str, invitation: &str, tag: &str,
     };
     let mut reader = None;
     let mut answer = String::new();
-    for (i, f) in items(frames).enumerate() {
-        let mut frame = unhex(f);
-        let fine = if i == 0 {
+    for f in items(frames) {
+        // What changes in the world for all frames that follow. The bytes of a frame have an even number of digits.
+        let (first, rest) = f.split_at(1);
+        if f.len() % 2 == 1 || first == "t" || first == "r" {
+            match first {
+                "t" => p.now = rest.parse().expect("a time"),
+                "r" => drop(p.memory.statuses.insert(unhex(rest), Status::Revoked)),
+                "e" => *p.memory.epochs.entry(unhex(rest)).or_default() += 1,
+                other => panic!("what is {other}?"),
+            }
+            p.memory.version += u64::from(first != "t");
+            continue;
+        }
+        let (world, mut frame) = (p.world(), unhex(f));
+        let fine = if answer.is_empty() {
             reader = Reader::open(&world, &expect, &frame).ok();
             reader.is_some()
         } else {
@@ -278,6 +303,13 @@ pub fn answer(line: &str) -> String {
                 w.verify(&authority, &message, &proof)
             };
             u8::from(result.is_ok()).to_string()
+        }
+        "signers" => {
+            let (p, rest) = (Place::new(&f[1..8]), &f[8..]);
+            match p.world().signers(&unhex(rest[0]), &unhex(rest[1]), &unhex(rest[2])) {
+                Ok(s) => s.keys.iter().map(|k| hex(k)).collect::<Vec<_>>().join(","),
+                Err(_) => "-".into(),
+            }
         }
         "evidence" => {
             let (p, rest) = (Place::new(&f[1..8]), &f[8..]);

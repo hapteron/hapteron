@@ -26,7 +26,7 @@ static void write(place &place, std::uint8_t order, std::int32_t seal, std::uint
     answer a(place, hear());
     auto author = key::generate(HPT_ML_DSA_65);
     terms t;
-    t.order = order, t.window = window, t.label = view("peer").copy(), t.until = in_a_minute();
+    t.order = order, t.window = window, t.label = view("peer").copy(), t.until = place.time() + 600;
     source source(place, author, t, std::move(a));
     say(author.authority());
     say(source.frame());
@@ -46,7 +46,7 @@ static void read(place &place, std::uint8_t order, std::int32_t seal, std::uint3
     auto me = key::generate(HPT_ED25519);
     std::vector<hpt_offer> offers;
     if (seal) offers.push_back({seal, HPT_X_WING});
-    invitation invitation(place, &me, in_a_minute(), offers);
+    invitation invitation(place, &me, 0, offers);
     say(invitation.frame());
     expect e;
     e.author = hear(), e.me = me.authority(), e.invitation = &invitation, e.window = window, e.keep = 10;
@@ -63,7 +63,7 @@ static void read(place &place, std::uint8_t order, std::int32_t seal, std::uint3
         if (e.position == 17 && order == HPT_ANY) kept = frame;
     }
     say(std::to_string(count) + " messages, " + std::to_string(reader.proven()) + " proven, label " +
-        std::string(view(reader.label).text()));
+        std::string(view(reader.label()).text()));
     say(window ? reader.evidence(17, kept) : bytes());
 }
 
@@ -77,8 +77,11 @@ int main(int count, char **arguments) {
         place place("peer");
         std::string what = arguments[1];
         auto number = [&](int i) { return i < count ? std::stol(arguments[i]) : 0; };
-        if (what == "write") write(place, std::uint8_t(number(2)), std::int32_t(number(3)), std::uint32_t(number(4)));
-        else if (what == "read") read(place, std::uint8_t(number(2)), std::int32_t(number(3)), std::uint32_t(number(4)));
+        auto order = std::uint8_t(number(2));
+        auto seal = std::int32_t(number(3));
+        auto window = std::uint32_t(number(4));
+        if (what == "write") write(place, order, seal, window);
+        else if (what == "read") read(place, order, seal, window);
         else check(place);
     } catch (const std::exception &e) {
         std::cerr << e.what() << std::endl;

@@ -1,15 +1,19 @@
-// Package hapteron proves who said something, with few post-quantum signatures: one signature can cover many statements,
-// and in a stream the messages between two signatures are proven by tags or hashes.
+// Package hapteron proves who said something, with few post-quantum signatures: one signature can cover many
+// statements, and in a stream the messages between two signatures are proven by tags or hashes.
 //
 //	place, _ := hapteron.NewPlace("example", hapteron.SHA256, "")
 //	key, _ := hapteron.GenerateKey(hapteron.MLDSA65)
 //	proof, _ := key.Prove(place, hapteron.KindMessage, []byte("hello"))
 //	err := place.Verify(key.Authority(), hapteron.KindMessage, []byte("hello"), proof)
 //
+// All times count in whole seconds. What the zero time means is said where it is allowed. Any other time before 1970 is
+// refused with [Argument].
+//
 // This calls the C interface through cgo. bindings/build.sh puts the library where this package looks for it.
 //
-// A Place and a Key can be used by many goroutines at once. A Source and a Reader belong to one at a time. What the library
-// keeps is released when Go has no use for it any more. Close does it earlier: nobody may be using the object then.
+// A Place and a Key can be used by many goroutines at once. Everything else belongs to one at a time. What the library
+// keeps is released when Go has no use for it any more. Close does it earlier: nobody may be using the object then, and
+// what is done with it afterwards is refused with [Argument].
 package hapteron
 
 /*
@@ -36,8 +40,11 @@ static int32_t with_signature(hpt_place *place, int32_t algorithm, uintptr_t con
 import "C"
 
 import (
+	"bytes"
+	"math"
 	"runtime"
 	"runtime/cgo"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -78,7 +85,8 @@ const (
 	KindList       Kind = C.HPT_LIST
 )
 
-// Refused is the error for every answer that is no. The numbers never change.
+// Refused is the error for every answer that is no. The numbers never change. bindings/README.md says what to do about
+// each of them.
 type Refused int32
 
 const (
@@ -87,6 +95,7 @@ const (
 	TooDeep          Refused = C.HPT_R_TOO_DEEP
 	UnknownModule    Refused = C.HPT_R_UNKNOWN_MODULE
 	WrongForm        Refused = C.HPT_R_WRONG_FORM
+	BadKey           Refused = C.HPT_R_BAD_KEY
 	BadSignature     Refused = C.HPT_R_BAD_SIGNATURE
 	NotAllowed       Refused = C.HPT_R_NOT_ALLOWED
 	TooFew           Refused = C.HPT_R_TOO_FEW
@@ -104,6 +113,8 @@ const (
 	NoKey            Refused = C.HPT_R_NO_KEY
 	Anonymous        Refused = C.HPT_R_ANONYMOUS
 	WindowTooLarge   Refused = C.HPT_R_WINDOW_TOO_LARGE
+	NotThisKind      Refused = C.HPT_R_NOT_THIS_KIND
+	NewEpoch         Refused = C.HPT_R_NEW_EPOCH
 	BadTag           Refused = C.HPT_R_BAD_TAG
 	OutOfOrder       Refused = C.HPT_R_OUT_OF_ORDER
 	Repeated         Refused = C.HPT_R_REPEATED
@@ -112,10 +123,13 @@ const (
 	NoCheckpoint     Refused = C.HPT_R_NO_CHECKPOINT
 	CheckpointDue    Refused = C.HPT_R_CHECKPOINT_DUE
 	NothingNew       Refused = C.HPT_R_NOTHING_NEW
+	TooLate          Refused = C.HPT_R_TOO_LATE
 	NotSigned        Refused = C.HPT_R_NOT_SIGNED
 	NoSpace          Refused = C.HPT_R_NO_SPACE
 	Busy             Refused = C.HPT_R_BUSY
 	Gone             Refused = C.HPT_R_GONE
+	OtherPlace       Refused = C.HPT_R_OTHER_PLACE
+	OtherKey         Refused = C.HPT_R_OTHER_KEY
 	Unexpected       Refused = C.HPT_R_UNEXPECTED
 	File             Refused = C.HPT_R_FILE
 	Argument         Refused = C.HPT_R_ARGUMENT
@@ -130,7 +144,12 @@ func refused(code C.int32_t) error {
 	return Refused(code)
 }
 
+// view is what C sees of a slice. An empty slice can still point to something, for example message[:0]. That pointer is
+// left out: nobody needs it, and cgo ends the program if it finds it in memory for C and it is not pinned.
 func view(b []byte) C.hpt_view {
+	if len(b) == 0 {
+		return C.hpt_view{}
+	}
 	return C.hpt_view{data: (*C.uint8_t)(unsafe.SliceData(b)), length: C.size_t(len(b))}
 }
 
@@ -151,9 +170,24 @@ func pinned(b []byte, pin *runtime.Pinner) C.hpt_view {
 	return view(b)
 }
 
+// copied also works for more than 2 GB, and C.GoBytes does not.
+func copied(data *C.uint8_t, length C.size_t) []byte {
+	return bytes.Clone(unsafe.Slice((*byte)(data), length))
+}
+
 func take(b C.hpt_bytes) []byte {
 	defer C.hpt_release(b)
-	return C.GoBytes(unsafe.Pointer(b.data), C.int(b.length))
+	return copied(b.data, b.length)
+}
+
+// split separates byte strings that have their length in three bytes in front of them.
+func split(joined []byte) [][]byte {
+	var all [][]byte
+	for len(joined) > 0 {
+		end := 3 + (int(joined[0])<<16 | int(joined[1])<<8 | int(joined[2]))
+		all, joined = append(all, joined[3:end:end]), joined[end:]
+	}
+	return all
 }
 
 func result(call func(out *C.hpt_bytes) C.int32_t) ([]byte, error) {
@@ -176,6 +210,15 @@ func results(count int, call func(out *C.hpt_bytes) C.int32_t) ([][]byte, error)
 	return all, nil
 }
 
+// give empties a handle, because the library takes its content over or releases it. The library refuses an empty
+// handle. This is one step, so that only one of several goroutines gets the content.
+func give[P any](handle *P, cleanup runtime.Cleanup) P {
+	cleanup.Stop()
+	content := atomic.SwapPointer((*unsafe.Pointer)(unsafe.Pointer(handle)), nil)
+	return *(*P)(unsafe.Pointer(&content))
+}
+
+// seconds makes a number of 2^63 or more out of a time before 1970. The library refuses that.
 func seconds(t time.Time) C.uint64_t {
 	if t.IsZero() {
 		return 0
@@ -183,17 +226,74 @@ func seconds(t time.Time) C.uint64_t {
 	return C.uint64_t(t.Unix())
 }
 
+// moment is the opposite of seconds. What comes after the last time that Go can compare with others becomes that time.
+func moment(seconds C.uint64_t) time.Time {
+	const last = math.MaxInt64 - 62_135_596_800 // Go counts from the year 1
+	return time.Unix(int64(min(seconds, last)), 0)
+}
+
+func number(yes bool) C.uint8_t {
+	if yes {
+		return 1
+	}
+	return 0
+}
+
+// ---- Frames ----
+
+// A FrameType says what a frame is for.
+type FrameType uint16
+
+const (
+	FrameInvitation FrameType = C.HPT_FRAME_INVITATION
+	FrameOpening    FrameType = C.HPT_FRAME_OPENING
+	FrameMessage    FrameType = C.HPT_FRAME_MESSAGE
+	FrameCheckpoint FrameType = C.HPT_FRAME_CHECKPOINT
+	FrameEvidence   FrameType = C.HPT_FRAME_EVIDENCE
+	FrameGrant      FrameType = C.HPT_FRAME_GRANT
+	FrameRevocation FrameType = C.HPT_FRAME_REVOCATION
+)
+
+// A Header says what a frame is. Only messages and checkpoints have more than a length and a type.
+type Header struct {
+	// Length is how many bytes the whole frame has, or 0 if fewer than 8 bytes of it are there.
+	Length uint32
+	Type   FrameType
+	// Last means that nothing follows.
+	Last bool
+	// Stream has the first bytes of [Reader.Stream].
+	Stream [8]byte
+	// Position is that of the message, or of the first message that the checkpoint covers.
+	Position uint64
+}
+
+// ReadHeader says what the next frame is. The data may end before the frame does, or go on after it: Length says how to
+// take the frame out of what arrives over a connection. Stream and Position need the first 24 bytes. This checks
+// nothing.
+func ReadHeader(data []byte) (Header, error) {
+	var h C.hpt_header
+	if err := refused(C.hpt_frame(view(data), &h)); err != nil {
+		return Header{}, err
+	}
+	header := Header{Length: uint32(h.length), Type: FrameType(h._type), Last: h.last == 1, Position: uint64(h.position)}
+	for i, b := range h.stream {
+		header.Stream[i] = byte(b)
+	}
+	return header, nil
+}
+
 // ---- Where statements count ----
 
-// A Place is where statements count: a name, the algorithms, the time, and what was revoked. What is signed for one domain
-// does not count in another.
+// A Place is where statements count: a name, the algorithms, the time, and what was revoked. What is signed for one
+// domain does not count in another.
 type Place struct {
 	h       *C.hpt_place
 	cleanup runtime.Cleanup
 }
 
-// NewPlace makes a place. The hash is usually SHA256. The store is a file that remembers grants and revocations. Without a
-// name, they are remembered in memory only.
+// NewPlace makes a place. The hash is usually SHA256. The store is a file that remembers grants and revocations.
+// Several programs can use the same file at the same time. What one of them writes, the others know a tenth of a second
+// later. Without a name, they are remembered in memory only.
 func NewPlace(domain string, hash Algorithm, store string) (*Place, error) {
 	var file *C.char
 	if store != "" {
@@ -209,16 +309,19 @@ func NewPlace(domain string, hash Algorithm, store string) (*Place, error) {
 }
 
 // Close releases the place.
-func (p *Place) Close() {
-	p.cleanup.Stop()
-	C.hpt_place_free(p.h)
-	p.h = nil
+func (p *Place) Close() { C.hpt_place_free(give(&p.h, p.cleanup)) }
+
+// Time is the time that the place uses: that of the clock, unless another one was set.
+func (p *Place) Time() time.Time {
+	defer runtime.KeepAlive(p)
+	return moment(C.hpt_place_time(p.h))
 }
 
-// SetTime makes the place use this time instead of the clock. The zero time goes back to the clock.
-func (p *Place) SetTime(now time.Time) {
-	C.hpt_place_set_time(p.h, seconds(now))
-	runtime.KeepAlive(p)
+// SetTime makes the place use this time instead of the clock. The zero time goes back to the clock, and so does the
+// first second of 1970.
+func (p *Place) SetTime(now time.Time) error {
+	defer runtime.KeepAlive(p)
+	return refused(C.hpt_place_set_time(p.h, seconds(now)))
 }
 
 // Without takes an algorithm out of use. Call this before the place is used for anything else.
@@ -227,9 +330,9 @@ func (p *Place) Without(algorithm Algorithm) error {
 	return refused(C.hpt_place_without(p.h, C.int32_t(algorithm)))
 }
 
-// WithSignature adds a signature algorithm that the library does not have. The function says whether a signature of this
-// digest is right, and a panic counts as a no. Many goroutines may call it at once. The number is up to you: those below
-// -65536 are for private use. Call this before the place is used for anything else.
+// WithSignature adds a signature algorithm that the library does not have. The function says whether a signature of
+// this digest is right, and a panic counts as a no. Many goroutines may call it at once. The number is up to you: those
+// below -65536 are for private use. Call this before the place is used for anything else.
 func (p *Place) WithSignature(algorithm Algorithm, check func(public, digest, signature []byte) bool) error {
 	defer runtime.KeepAlive(p)
 	return refused(C.with_signature(p.h, C.int32_t(algorithm), C.uintptr_t(cgo.NewHandle(check))))
@@ -241,7 +344,7 @@ func (p *Place) ID(authority []byte) ([]byte, error) {
 	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_id(p.h, view(authority), out) })
 }
 
-// Digest is what the signature of a key covers.
+// Digest is what the signature of a key covers. For a content that arrives in pieces, see [Digester].
 func (p *Place) Digest(kind Kind, content []byte) ([]byte, error) {
 	defer runtime.KeepAlive(p)
 	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_digest(p.h, C.uint8_t(kind), view(content), out) })
@@ -251,6 +354,30 @@ func (p *Place) Digest(kind Kind, content []byte) ([]byte, error) {
 func (p *Place) Verify(authority []byte, kind Kind, content, proof []byte) error {
 	defer runtime.KeepAlive(p)
 	return refused(C.hpt_verify(p.h, view(authority), C.uint8_t(kind), view(content), view(proof)))
+}
+
+// Signers are those who signed.
+type Signers struct {
+	// Keys are the authorities of the keys, which are those of the grantee if there was a grant.
+	Keys [][]byte
+	// Until is the last second in which all grants in the proof count, or the zero time if there are none.
+	Until time.Time
+}
+
+// VerifyDigest is the same as Verify for the digest of a content, and says who signed.
+func (p *Place) VerifyDigest(authority, digest, proof []byte) (Signers, error) {
+	defer runtime.KeepAlive(p)
+	var keys C.hpt_bytes
+	var until C.uint64_t
+	code := C.hpt_verify_digest(p.h, view(authority), view(digest), view(proof), &keys, &until)
+	if err := refused(code); err != nil {
+		return Signers{}, err
+	}
+	s := Signers{Keys: split(take(keys))}
+	if until != math.MaxUint64 {
+		s.Until = moment(until)
+	}
+	return s, nil
 }
 
 // Shown is what evidence proves: the message has this position in this stream.
@@ -271,28 +398,69 @@ func (p *Place) CheckEvidence(author, message, evidence []byte) (Shown, error) {
 	return Shown{uint64(position), take(stream), take(label)}, nil
 }
 
-// Record remembers a grant, so that proofs need not show it any more.
-func (p *Place) Record(g Grant) error {
+// CheckGrant returns nil only if this grant counts now.
+func (p *Place) CheckGrant(grant []byte) error {
 	defer runtime.KeepAlive(p)
-	return refused(C.hpt_record(p.h, view(g.Grantor), view(g.Grantee), seconds(g.Since), seconds(g.Until), view(g.Evidence)))
+	return refused(C.hpt_check_grant(p.h, view(grant)))
 }
 
-// Revoke ends a grant or a stream for good. The evidence comes from [Revocation].
-func (p *Place) Revoke(author []byte, kind Kind, content, evidence []byte) error {
+// Record checks a grant, and remembers it until it ends, so that proofs need not contain it. See [GrantedAndRecorded].
+// Anybody can make grants, so look at the grantor first if this one comes from a stranger.
+func (p *Place) Record(grant []byte) error {
 	defer runtime.KeepAlive(p)
-	return refused(C.hpt_revoke(p.h, view(author), C.uint8_t(kind), view(content), view(evidence)))
+	return refused(C.hpt_record(p.h, view(grant)))
 }
 
-// RevokeAll ends everything that this author signed so far. The evidence comes from [RevocationOfAll].
-func (p *Place) RevokeAll(author, evidence []byte) error {
+// Revoke checks a revocation, and remembers it for good. It counts only where this was called, so every place needs it.
+// It does no harm if it arrives twice or late. See [Revocation] and [RevocationOfAll].
+//
+// Anybody can revoke what they signed themselves, so look at the [RevocationAuthor] first if this one comes from a
+// stranger.
+func (p *Place) Revoke(revocation []byte) error {
 	defer runtime.KeepAlive(p)
-	return refused(C.hpt_revoke_all(p.h, view(author), view(evidence)))
+	return refused(C.hpt_revoke(p.h, view(revocation)))
 }
+
+// A Digester is [Place.Digest] for a content that arrives in pieces, for example from a large file. It is an io.Writer
+// for the content. Then Finish returns the digest.
+type Digester struct {
+	h       *C.hpt_digester
+	cleanup runtime.Cleanup
+}
+
+// NewDigester begins the digest of a content.
+func NewDigester(place *Place, kind Kind) (*Digester, error) {
+	defer runtime.KeepAlive(place)
+	d := &Digester{}
+	if err := refused(C.hpt_digester_new(place.h, C.uint8_t(kind), &d.h)); err != nil {
+		return nil, err
+	}
+	d.cleanup = runtime.AddCleanup(d, func(h *C.hpt_digester) { C.hpt_digester_free(h) }, d.h)
+	return d, nil
+}
+
+// Write adds a piece.
+func (d *Digester) Write(piece []byte) (int, error) {
+	defer runtime.KeepAlive(d)
+	if err := refused(C.hpt_digester_add(d.h, view(piece))); err != nil {
+		return 0, err
+	}
+	return len(piece), nil
+}
+
+// Finish returns the digest. The digester is used up then.
+func (d *Digester) Finish() ([]byte, error) {
+	h := give(&d.h, d.cleanup)
+	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_digester_finish(h, out) })
+}
+
+// Close releases a digester that was not finished.
+func (d *Digester) Close() { C.hpt_digester_free(give(&d.h, d.cleanup)) }
 
 // ---- Signers ----
 
-// A Signer speaks for an authority: a [Key], several signers in a [Group], or a type of your own whose key is somewhere else.
-// See [AuthorityOf] and [ProofOf] for that.
+// A Signer has an authority and makes proofs: a [Key], several signers in a [Group], or a type of your own whose key is
+// somewhere else. See [AuthorityOf] and [ProofOf] for that.
 type Signer interface {
 	Authority() []byte
 	Prove(place *Place, kind Kind, content []byte) ([]byte, error)
@@ -305,7 +473,11 @@ type Key struct {
 	cleanup   runtime.Cleanup
 }
 
-func newKey(h *C.hpt_key) (*Key, error) {
+func newKey(call func(out **C.hpt_key) C.int32_t) (*Key, error) {
+	var h *C.hpt_key
+	if err := refused(call(&h)); err != nil {
+		return nil, err
+	}
 	k := &Key{h: h}
 	k.cleanup = runtime.AddCleanup(k, func(h *C.hpt_key) { C.hpt_key_free(h) }, h)
 	var err error
@@ -320,11 +492,7 @@ func NewPrivateKey(algorithm Algorithm) ([]byte, error) {
 
 // NewKey is for a private key from [NewPrivateKey].
 func NewKey(algorithm Algorithm, private []byte) (*Key, error) {
-	var h *C.hpt_key
-	if err := refused(C.hpt_key_new(C.int32_t(algorithm), view(private), &h)); err != nil {
-		return nil, err
-	}
-	return newKey(h)
+	return newKey(func(out **C.hpt_key) C.int32_t { return C.hpt_key_new(C.int32_t(algorithm), view(private), out) })
 }
 
 // GenerateKey makes a key that is gone when the program ends.
@@ -336,40 +504,43 @@ func GenerateKey(algorithm Algorithm) (*Key, error) {
 	return NewKey(algorithm, private)
 }
 
-// RemoteKey is a key that a hapterond keeps in another process.
-func RemoteKey(socket, name string) (*Key, error) {
+// OpenKey is the key in a file that "hapteron keygen" made.
+func OpenKey(path string) (*Key, error) {
+	p := C.CString(path)
+	defer C.free(unsafe.Pointer(p))
+	return newKey(func(out **C.hpt_key) C.int32_t { return C.hpt_key_open(p, out) })
+}
+
+// RemoteKey is a key that a hapterond keeps in another process. That hapterond works for one domain, and refuses to
+// sign for another one. Statements that wait at the same time share a signature, and their proofs are lists.
+func RemoteKey(socket, name string) (*Key, error) { return remoteKey(socket, name, false) }
+
+// RemoteKeyAlone is the same, but every proof has a signature of its own. Some verifiers cannot check lists, for
+// example contracts on a blockchain.
+func RemoteKeyAlone(socket, name string) (*Key, error) { return remoteKey(socket, name, true) }
+
+func remoteKey(socket, name string, alone bool) (*Key, error) {
 	s, n := C.CString(socket), C.CString(name)
 	defer C.free(unsafe.Pointer(s))
 	defer C.free(unsafe.Pointer(n))
-	var h *C.hpt_key
-	if err := refused(C.hpt_key_remote(s, n, &h)); err != nil {
-		return nil, err
-	}
-	return newKey(h)
+	return newKey(func(out **C.hpt_key) C.int32_t { return C.hpt_key_remote(s, n, number(alone), out) })
 }
 
-// Shared is for many goroutines: what they want to have signed at the same time shares a signature. At most this many
-// statements wait. This takes the key over.
+// Shared is for many goroutines: what they want to have signed for this place at the same time shares a signature. At
+// most this many statements wait. This takes the key over.
 func (k *Key) Shared(place *Place, most int) (*Key, error) {
-	defer runtime.KeepAlive(place)
-	k.cleanup.Stop()
-	inner := k.h
-	k.h = nil
-	var h *C.hpt_key
-	if err := refused(C.hpt_key_shared(place.h, inner, C.size_t(most), &h)); err != nil {
-		return nil, err
+	if most < 0 {
+		return nil, Argument
 	}
-	return newKey(h)
+	defer runtime.KeepAlive(place)
+	inner := give(&k.h, k.cleanup)
+	return newKey(func(out **C.hpt_key) C.int32_t { return C.hpt_key_shared(place.h, inner, C.size_t(most), out) })
 }
 
 // Close releases the key.
-func (k *Key) Close() {
-	k.cleanup.Stop()
-	C.hpt_key_free(k.h)
-	k.h = nil
-}
+func (k *Key) Close() { C.hpt_key_free(give(&k.h, k.cleanup)) }
 
-// Authority says who this key speaks for.
+// Authority is what others need to check the proofs of this key.
 func (k *Key) Authority() []byte { return k.authority }
 
 // Prove makes the proof that this authority authorises this content.
@@ -379,6 +550,13 @@ func (k *Key) Prove(place *Place, kind Kind, content []byte) ([]byte, error) {
 	return result(func(out *C.hpt_bytes) C.int32_t {
 		return C.hpt_key_prove(place.h, k.h, C.uint8_t(kind), view(content), out)
 	})
+}
+
+// ProveDigest is the same for the digest of a content. It is not for remote and shared keys, because these need the
+// content.
+func (k *Key) ProveDigest(digest []byte) ([]byte, error) {
+	defer runtime.KeepAlive(k)
+	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_key_prove_digest(k.h, view(digest), out) })
 }
 
 // AuthorityOf is the authority of a key that something else keeps.
@@ -393,10 +571,13 @@ func ProofOf(signature []byte) ([]byte, error) {
 
 // Threshold is the authority of at least so many of these authorities.
 func Threshold(need int, members ...[]byte) ([]byte, error) {
+	if uint64(need) > math.MaxUint32 { // a negative number is larger than that, too
+		return nil, Argument
+	}
 	var pin runtime.Pinner
 	defer pin.Unpin()
 	v, n := views(members, &pin)
-	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_threshold(C.uint8_t(need), v, n, out) })
+	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_threshold(C.uint32_t(need), v, n, out) })
 }
 
 // Absent is the authority of a member of a [Group] that does not take part.
@@ -463,54 +644,6 @@ func (l *limited) Prove(place *Place, kind Kind, content []byte) ([]byte, error)
 	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_limited_proof(view(content), view(proof), out) })
 }
 
-// Grant says that the grantor gave its word to the grantee, from one second to another, both included.
-type Grant struct {
-	Grantor, Grantee  []byte
-	Since, Until      time.Time
-	Evidence, Content []byte
-}
-
-// NewGrant lets the grantor give its word to an authority.
-func NewGrant(place *Place, grantor Signer, grantee []byte, since, until time.Time) (Grant, error) {
-	defer runtime.KeepAlive(place)
-	g := Grant{Grantor: grantor.Authority(), Grantee: grantee, Since: since, Until: until}
-	var err error
-	g.Content, err = result(func(out *C.hpt_bytes) C.int32_t {
-		return C.hpt_grant(place.h, view(g.Grantor), view(grantee), seconds(since), seconds(until), out)
-	})
-	if err != nil {
-		return g, err
-	}
-	g.Evidence, err = grantor.Prove(place, KindGrant, g.Content)
-	return g, err
-}
-
-type granted struct {
-	grant    Grant
-	signer   Signer
-	evidence []byte
-}
-
-// Granted is a signer that got a grant. It speaks for the grantor.
-func Granted(grant Grant, signer Signer) Signer { return &granted{grant, signer, grant.Evidence} }
-
-// GrantedAndRecorded is the same with short proofs. They convince only places that have recorded the grant.
-func GrantedAndRecorded(grant Grant, signer Signer) Signer { return &granted{grant, signer, nil} }
-
-func (g *granted) Authority() []byte { return g.grant.Grantor }
-
-func (g *granted) Prove(place *Place, kind Kind, content []byte) ([]byte, error) {
-	defer runtime.KeepAlive(place)
-	proof, err := g.signer.Prove(place, kind, content)
-	if err != nil {
-		return nil, err
-	}
-	since, until := seconds(g.grant.Since), seconds(g.grant.Until)
-	return result(func(out *C.hpt_bytes) C.int32_t {
-		return C.hpt_granted_proof(place.h, view(g.grant.Grantee), since, until, view(g.evidence), view(proof), out)
-	})
-}
-
 // ProveAll makes proofs for many statements of one kind, with one signature if possible.
 func ProveAll(place *Place, signer Signer, kind Kind, contents [][]byte) ([][]byte, error) {
 	defer runtime.KeepAlive(place)
@@ -546,26 +679,119 @@ func ProveAll(place *Place, signer Signer, kind Kind, contents [][]byte) ([][]by
 	})
 }
 
-// Revocation is the evidence for [Place.Revoke]. The kind and the content are those of the statement that began it: KindGrant
-// and [Grant.Content], or KindOpen and [Source.Content].
-func Revocation(place *Place, author Signer, kind Kind, content []byte) ([]byte, error) {
-	digest, err := place.Digest(kind, content)
+// ---- Grants and revocations. Each of them is one byte string, to be stored and sent ----
+
+// signed is a grant or a revocation with the proof of its author. The call makes one without a proof, and the content
+// that the author has to sign.
+func signed(place *Place, author Signer, kind Kind, call func(frame, content *C.hpt_bytes) C.int32_t) ([]byte, error) {
+	defer runtime.KeepAlive(place)
+	var frame, content C.hpt_bytes
+	if err := refused(call(&frame, &content)); err != nil {
+		return nil, err
+	}
+	unsigned := take(frame)
+	proof, err := author.Prove(place, kind, take(content))
 	if err != nil {
 		return nil, err
 	}
-	return author.Prove(place, KindRevoke, digest)
+	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_signed(view(unsigned), view(proof), out) })
 }
 
-// RevocationOfAll is the evidence for [Place.RevokeAll].
-func RevocationOfAll(place *Place, author Signer) ([]byte, error) {
-	defer runtime.KeepAlive(place)
-	content, err := result(func(out *C.hpt_bytes) C.int32_t {
-		return C.hpt_revoke_all_content(place.h, view(author.Authority()), out)
+// NewGrant lets the authority grantee sign for the grantor, from one second to another, both included. Let the grant
+// begin some minutes ago, because clocks differ, or with the zero time: then it has no beginning. The result is a byte
+// string, to be stored and sent.
+func NewGrant(place *Place, grantor Signer, grantee []byte, since, until time.Time) ([]byte, error) {
+	return signed(place, grantor, KindGrant, func(grant, content *C.hpt_bytes) C.int32_t {
+		from, to := seconds(since), seconds(until)
+		return C.hpt_grant(place.h, view(grantor.Authority()), view(grantee), from, to, grant, content)
 	})
+}
+
+// Grant is what a grant says: the grantor lets the grantee sign for it, from Since to Until, both included. Epoch is
+// how often the grantor had ended everything before.
+type Grant struct {
+	Grantor, Grantee []byte
+	Since, Until     time.Time
+	Epoch            uint64
+}
+
+// ReadGrant does not check the grant. See [Place.CheckGrant].
+func ReadGrant(grant []byte) (Grant, error) {
+	var grantor, grantee C.hpt_bytes
+	var since, until, epoch C.uint64_t
+	if err := refused(C.hpt_grant_read(view(grant), &grantor, &grantee, &since, &until, &epoch)); err != nil {
+		return Grant{}, err
+	}
+	return Grant{take(grantor), take(grantee), moment(since), moment(until), uint64(epoch)}, nil
+}
+
+// GrantedProof makes a proof of the grantor out of the proof of the grantee and the grant. If recorded is true, it is
+// short, because it does not contain the grant, but it convinces only places that have recorded the grant.
+func GrantedProof(place *Place, grant, proof []byte, recorded bool) ([]byte, error) {
+	defer runtime.KeepAlive(place)
+	return result(func(out *C.hpt_bytes) C.int32_t {
+		return C.hpt_granted_proof(place.h, view(grant), number(recorded), view(proof), out)
+	})
+}
+
+type granted struct {
+	grantor, grant []byte
+	signer         Signer
+	recorded       bool
+}
+
+// Granted is a signer that got a grant, and signs for the grantor. A grant for another key is refused with [OtherKey].
+func Granted(grant []byte, signer Signer) (Signer, error) { return newGranted(grant, signer, false) }
+
+// GrantedAndRecorded is the same with short proofs. They convince only places that have recorded the grant.
+func GrantedAndRecorded(grant []byte, signer Signer) (Signer, error) {
+	return newGranted(grant, signer, true)
+}
+
+func newGranted(grant []byte, signer Signer, recorded bool) (Signer, error) {
+	g, err := ReadGrant(grant)
 	if err != nil {
 		return nil, err
 	}
-	return author.Prove(place, KindRevokeAll, content)
+	if !bytes.Equal(g.Grantee, signer.Authority()) {
+		return nil, OtherKey
+	}
+	return &granted{g.Grantor, bytes.Clone(grant), signer, recorded}, nil
+}
+
+func (g *granted) Authority() []byte { return g.grantor }
+
+func (g *granted) Prove(place *Place, kind Kind, content []byte) ([]byte, error) {
+	proof, err := g.signer.Prove(place, kind, content)
+	if err != nil {
+		return nil, err
+	}
+	return GrantedProof(place, g.grant, proof, g.recorded)
+}
+
+// Revocation ends a grant that the author signed, or a stream. The frame is the grant, or the first frame of the
+// stream. The result is for [Place.Revoke].
+func Revocation(place *Place, author Signer, frame []byte) ([]byte, error) {
+	return signed(place, author, KindRevoke, func(revocation, request *C.hpt_bytes) C.int32_t {
+		return C.hpt_revocation(place.h, view(author.Authority()), view(frame), revocation, request)
+	})
+}
+
+// RevocationOfAll ends every grant and every stream that the author signed so far. The result is for [Place.Revoke].
+//
+// Single messages that the author signed go on to count: whoever does not want that has to stop trusting the author.
+//
+// Give the result to the place of the author as well, and let that one have a store. Otherwise the author goes on to
+// make grants and streams that all others refuse with [OldEpoch].
+func RevocationOfAll(place *Place, author Signer) ([]byte, error) {
+	return signed(place, author, KindRevokeAll, func(revocation, request *C.hpt_bytes) C.int32_t {
+		return C.hpt_revocation_of_all(place.h, view(author.Authority()), revocation, request)
+	})
+}
+
+// RevocationAuthor says whose revocation this is. It does not check it.
+func RevocationAuthor(revocation []byte) ([]byte, error) {
+	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_revocation_author(view(revocation), out) })
 }
 
 // ---- Streams ----
@@ -580,10 +806,27 @@ type Invitation struct {
 	cleanup runtime.Cleanup
 }
 
-// NewInvitation asks for a stream until some time. The best offer comes first. Without offers, there is no key. me may be nil,
-// but nobody encrypts for a reader that does not say who it is.
+// NewInvitation asks for a stream. The invitation counts until some time. With the zero time, it counts for ten minutes
+// from [Place.Time]: the clock of the source may be ahead. The best offer comes first. Without offers, it is AES256GCM
+// with XWing. me may be nil, but nobody encrypts for a reader that does not say who it is.
 func NewInvitation(place *Place, me Signer, until time.Time, offers ...Offer) (*Invitation, error) {
+	if len(offers) == 0 {
+		offers = []Offer{{AES256GCM, XWing}}
+	}
+	return newInvitation(place, me, until, offers)
+}
+
+// NewInvitationWithoutKey asks for a stream without a key. Nothing is encrypted: the stream is just a new one. me may
+// be nil.
+func NewInvitationWithoutKey(place *Place, me Signer, until time.Time) (*Invitation, error) {
+	return newInvitation(place, me, until, nil)
+}
+
+func newInvitation(place *Place, me Signer, until time.Time, offers []Offer) (*Invitation, error) {
 	defer runtime.KeepAlive(place)
+	if until.IsZero() {
+		until = place.Time().Add(10 * time.Minute)
+	}
 	var name, proof []byte
 	if me != nil {
 		name = me.Authority()
@@ -610,6 +853,9 @@ func NewInvitation(place *Place, me Signer, until time.Time, offers ...Offer) (*
 	return i, err
 }
 
+// Close releases the invitation. It is not needed any more once the stream is open.
+func (i *Invitation) Close() { C.hpt_invitation_free(give(&i.h, i.cleanup)) }
+
 // An Answer means that the source checked an invitation and agreed on a key. It is for one stream.
 type Answer struct {
 	// Reader is who asked. Look whether it is welcome before you go on.
@@ -631,6 +877,9 @@ func Accept(place *Place, invitation []byte) (*Answer, error) {
 	return a, nil
 }
 
+// Close releases an answer that is not used, because the reader is not welcome.
+func (a *Answer) Close() { C.hpt_answer_free(give(&a.h, a.cleanup)) }
+
 // Terms describe a stream.
 type Terms struct {
 	// AnyOrder means that messages may be lost or arrive in any order. Otherwise all of them arrive in order.
@@ -643,55 +892,57 @@ type Terms struct {
 	Label []byte
 	// CheckpointSigner is another authority that signs the checkpoints.
 	CheckpointSigner []byte
-	// The stream counts from Since to Until, both included.
+	// The stream counts from Since to Until, both included. With the zero time as Since, it has no beginning.
 	Since, Until time.Time
 	// Introduce sends the authority of the author along, for readers that know only its hash.
 	Introduce bool
-	// Answer is for the reader that asked for the stream.
+	// Answer is for the reader that asked for the stream. A second stream with the same one is refused with [Argument].
 	Answer *Answer
 }
 
 // A Source is the sending side of a stream.
 type Source struct {
-	// Frame is the first one to send.
+	// Frame is the first one to send. [Revocation] needs it to end the stream.
 	Frame []byte
-	// Content is what [Revocation] needs to end the stream, together with KindOpen.
-	Content []byte
-	place   *Place
-	h       *C.hpt_source
-	cleanup runtime.Cleanup
+	// Stream is what the stream is known by.
+	Stream []byte
+	// Until is the last second in which the stream counts. It is not after the end of a grant that was used to open it.
+	Until time.Time
+	// Encrypted says whether messages are encrypted.
+	Encrypted bool
+	place     *Place
+	h         *C.hpt_source
+	cleanup   runtime.Cleanup
 }
 
-// Open opens a stream.
+// Open opens a stream. The answer in the terms is used up, even if this fails.
 func Open(place *Place, author Signer, t Terms) (*Source, error) {
 	defer runtime.KeepAlive(place)
 	var pin runtime.Pinner
 	defer pin.Unpin()
 	terms := C.hpt_terms{
-		window: C.uint32_t(t.Window), audience: pinned(t.Audience, &pin), label: pinned(t.Label, &pin),
-		signer: pinned(t.CheckpointSigner, &pin), since: seconds(t.Since), until: seconds(t.Until),
+		introduce: number(t.Introduce), window: C.uint32_t(t.Window), audience: pinned(t.Audience, &pin),
+		label: pinned(t.Label, &pin), signer: pinned(t.CheckpointSigner, &pin),
+		since: seconds(t.Since), until: seconds(t.Until),
 	}
 	if t.AnyOrder {
 		terms.order = C.HPT_ANY
 	}
-	if t.Introduce {
-		terms.introduce = 1
-	}
 	var answer *C.hpt_answer
 	if t.Answer != nil {
-		t.Answer.cleanup.Stop()
-		answer, t.Answer.h = t.Answer.h, nil
+		if answer = give(&t.Answer.h, t.Answer.cleanup); answer == nil {
+			return nil, Argument // for the library, there would be no answer, and so no key
+		}
 	}
 	s := &Source{place: place}
 	var draft *C.hpt_draft
-	var err error
-	s.Content, err = result(func(out *C.hpt_bytes) C.int32_t {
+	content, err := result(func(out *C.hpt_bytes) C.int32_t {
 		return C.hpt_draft_new(place.h, view(author.Authority()), &terms, answer, &draft, out)
 	})
 	if err != nil {
 		return nil, err
 	}
-	proof, err := author.Prove(place, KindOpen, s.Content)
+	proof, err := author.Prove(place, KindOpen, content)
 	if err != nil {
 		C.hpt_draft_free(draft)
 		return nil, err
@@ -701,18 +952,18 @@ func Open(place *Place, author Signer, t Terms) (*Source, error) {
 		return nil, err
 	}
 	s.cleanup = runtime.AddCleanup(s, func(h *C.hpt_source) { C.hpt_source_free(h) }, s.h)
+	var stream C.hpt_bytes
+	var until C.uint64_t
+	var encrypted C.uint8_t
+	if err := refused(C.hpt_source_about(s.h, &stream, &until, &encrypted)); err != nil {
+		return nil, err
+	}
+	s.Stream, s.Until, s.Encrypted = take(stream), moment(until), encrypted == 1
 	return s, nil
 }
 
 // Close releases the source. It says nothing to the reader: see [Source.End] and [Source.Checkpoint].
-func (s *Source) Close() {
-	s.cleanup.Stop()
-	C.hpt_source_free(s.h)
-	s.h = nil
-}
-
-// Stream is what the stream is known by.
-func (s *Source) Stream() ([]byte, error) { return s.place.Digest(KindOpen, s.Content) }
+func (s *Source) Close() { C.hpt_source_free(give(&s.h, s.cleanup)) }
 
 // Room is how many messages fit before a checkpoint has to be sent.
 func (s *Source) Room() uint64 {
@@ -720,7 +971,8 @@ func (s *Source) Room() uint64 {
 	return uint64(C.hpt_source_room(s.h))
 }
 
-// Data appends the frame for a message to a buffer, which may be nil. It is not for streams for everybody in any order.
+// Data appends the frame for a message to a buffer, which may be nil. The message may be in the same buffer. This is
+// not for streams for everybody in any order.
 func (s *Source) Data(buffer, message []byte) ([]byte, error) {
 	defer runtime.KeepAlive(s)
 	begin, need := len(buffer), len(message)+int(C.hpt_source_overhead(s.h))
@@ -742,8 +994,9 @@ func (s *Source) Add(message []byte) error {
 	return refused(C.hpt_source_add(s.h, view(message)))
 }
 
-// Checkpoint makes one signature for everything since the last time. The first frame is the checkpoint, the others are the
-// messages that were added. last: nothing follows. If this fails, it can be tried again.
+// Checkpoint makes one signature for everything since the last time. The first frame is the checkpoint, the others are
+// the messages that were added. These may be lost or change places, but each of them needs the checkpoint: it is best
+// sent several times. last: nothing follows. If this fails, the messages wait again.
 func (s *Source) Checkpoint(signer Signer, last bool) ([][]byte, error) {
 	content, err := s.Cut(last)
 	if err != nil {
@@ -762,18 +1015,15 @@ func (s *Source) Checkpoint(signer Signer, last bool) ([][]byte, error) {
 	return nil, err
 }
 
-// Cut is the first half of [Source.Checkpoint]: the content of the statement KindCheckpoint that has to be signed. The stream
-// can go on in the meantime.
+// Cut is the first half of [Source.Checkpoint]: the content of the statement KindCheckpoint that has to be signed. The
+// stream can go on in the meantime.
 func (s *Source) Cut(last bool) ([]byte, error) {
 	defer runtime.KeepAlive(s)
-	var l C.uint8_t
-	if last {
-		l = 1
-	}
-	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_source_cut(s.h, l, out) })
+	return result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_source_cut(s.h, number(last), out) })
 }
 
-// Confirm is the second half of [Source.Checkpoint]: the frames to send.
+// Confirm is the second half of [Source.Checkpoint]: the frames to send. It refuses a proof that no reader would
+// accept. Then call it again with the right one, or [Source.PutBack].
 func (s *Source) Confirm(proof []byte) ([][]byte, error) {
 	defer runtime.KeepAlive(s)
 	frame, err := result(func(out *C.hpt_bytes) C.int32_t { return C.hpt_source_checkpoint(s.h, view(proof), out) })
@@ -815,9 +1065,18 @@ type Expect struct {
 
 // A Reader is the receiving side of a stream.
 type Reader struct {
-	Author, Stream, Label []byte
-	h                     *C.hpt_reader
-	cleanup               runtime.Cleanup
+	Author []byte
+	// Stream is what the stream is known by.
+	Stream []byte
+	Label  []byte
+	// Signers are the keys that signed the opening, as in [Signers].
+	Signers [][]byte
+	// Until is the last second in which the stream counts. It is not after the end of a grant that was used to open it.
+	Until time.Time
+	// Encrypted says whether messages are encrypted.
+	Encrypted bool
+	h         *C.hpt_reader
+	cleanup   runtime.Cleanup
 }
 
 // Read begins to read a stream with its first frame.
@@ -831,27 +1090,29 @@ func Read(place *Place, e Expect, frame []byte) (*Reader, error) {
 		window: C.uint32_t(e.Window), keep: C.uint32_t(e.Keep),
 	}
 	if e.Invitation != nil {
-		expect.invitation = e.Invitation.h
+		if expect.invitation = e.Invitation.h; expect.invitation == nil {
+			return nil, Argument // for the library, there would be no invitation, and so no key
+		}
 	}
 	r := &Reader{}
 	if err := refused(C.hpt_reader_new(place.h, &expect, view(frame), &r.h)); err != nil {
 		return nil, err
 	}
 	r.cleanup = runtime.AddCleanup(r, func(h *C.hpt_reader) { C.hpt_reader_free(h) }, r.h)
-	var author, stream, label C.hpt_bytes
-	if err := refused(C.hpt_reader_about(r.h, &author, &stream, &label)); err != nil {
+	var author, stream, label, signers C.hpt_bytes
+	var until C.uint64_t
+	var encrypted C.uint8_t
+	code := C.hpt_reader_about(r.h, &author, &stream, &label, &signers, &until, &encrypted)
+	if err := refused(code); err != nil {
 		return nil, err
 	}
-	r.Author, r.Stream, r.Label = take(author), take(stream), take(label)
+	r.Author, r.Stream, r.Label, r.Signers = take(author), take(stream), take(label), split(take(signers))
+	r.Until, r.Encrypted = moment(until), encrypted == 1
 	return r, nil
 }
 
 // Close releases the reader.
-func (r *Reader) Close() {
-	r.cleanup.Stop()
-	C.hpt_reader_free(r.h)
-	r.h = nil
-}
+func (r *Reader) Close() { C.hpt_reader_free(give(&r.h, r.cleanup)) }
 
 // An EventKind says what a frame brought.
 type EventKind uint8
@@ -874,21 +1135,24 @@ type Event struct {
 	Message  []byte
 }
 
-// Take reads a frame. It is overwritten: an encrypted message is decrypted in place.
+// Take reads a frame. An encrypted message is decrypted in place, and the frame may be overwritten even if it is
+// refused. The reader itself does not change then.
 func (r *Reader) Take(frame []byte) (Event, error) {
 	defer runtime.KeepAlive(r)
 	if len(frame) == 0 {
 		return Event{}, Malformed
 	}
 	var e C.hpt_event
-	if err := refused(C.hpt_reader_take(r.h, (*C.uint8_t)(unsafe.SliceData(frame)), C.size_t(len(frame)), &e)); err != nil {
+	code := C.hpt_reader_take(r.h, (*C.uint8_t)(unsafe.SliceData(frame)), C.size_t(len(frame)), &e)
+	if err := refused(code); err != nil {
 		return Event{}, err
 	}
 	message := frame[e.offset : e.offset+e.length : e.offset+e.length]
 	return Event{EventKind(e.kind), uint64(e.position), message}, nil
 }
 
-// Settle checks the checkpoints that arrived. In a stream in order, one signature covers all of them.
+// Settle checks the checkpoints that arrived. In a stream in order, one signature covers all of them. If one of them is
+// not genuine, this returns an error, but the others count all the same.
 func (r *Reader) Settle() error {
 	defer runtime.KeepAlive(r)
 	return refused(C.hpt_reader_settle(r.h))
@@ -900,7 +1164,14 @@ func (r *Reader) Proven() uint64 {
 	return uint64(C.hpt_reader_proven(r.h))
 }
 
-// Evidence is something that proves one message to others. The frame is needed only for streams for everybody in any order.
+// Ended is true if the sender said that nothing follows. If it said so with a checkpoint, Settle has checked it.
+func (r *Reader) Ended() bool {
+	defer runtime.KeepAlive(r)
+	return C.hpt_reader_ended(r.h) == 1
+}
+
+// Evidence is something that proves one message to others. The checkpoint that covers it has to be among those that are
+// kept. The frame is needed only for streams for everybody in any order.
 func (r *Reader) Evidence(position uint64, frame []byte) ([]byte, error) {
 	defer runtime.KeepAlive(r)
 	return result(func(out *C.hpt_bytes) C.int32_t {

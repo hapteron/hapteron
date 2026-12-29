@@ -7,6 +7,7 @@ import Hapteron.Isolation
 import Hapteron.Modules
 import Hapteron.Statements
 import Hapteron.Registry
+import Hapteron.Signers
 import Hapteron.Complete
 import Hapteron.Standard
 import Hapteron.Stream

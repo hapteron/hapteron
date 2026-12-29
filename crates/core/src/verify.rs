@@ -18,14 +18,14 @@ pub enum Status {
 
 /// What a verifier remembers. Where it is kept is not decided here: see [`Registry`](crate::Registry) for one in memory.
 pub trait Memory: Sync {
-    /// How often this authority has ended everything it had signed.
+    /// How often this authority has ended all its grants and streams.
     fn epoch(&self, authority: &[u8]) -> u64;
     /// What is known about the grant or stream with this digest.
     fn status(&self, digest: &[u8]) -> Status;
     /// The bytes of the authority with this hash, if they are at hand. They count only through their hash.
     fn known(&self, id: &[u8]) -> Option<Vec<u8>>;
-    /// A number that is different whenever an epoch or a status is. A reader then need not ask again for every message. It
-    /// has to be given the same memory every time.
+    /// A number that is different whenever something was revoked or an epoch has changed. A reader then need not ask
+    /// again for every message. It has to be given the same memory every time.
     fn version(&self) -> Option<u64> {
         None
     }
@@ -62,18 +62,75 @@ pub struct World<'a> {
     pub memory: &'a dyn Memory,
 }
 
+/// Who signed, and until when that counts.
+#[derive(Clone, Debug)]
+pub struct Signers {
+    /// The authorities of the keys that signed, in the order of the proof. With a grant, these are the keys of the
+    /// grantee.
+    pub keys: Vec<Vec<u8>>,
+    /// The last second in which all grants of the proof count. Without grants this is the largest number.
+    pub until: u64,
+    /// What every signature in the proof covers, also those of the grants.
+    digests: Vec<Vec<u8>>,
+}
+
 impl World<'_> {
-    /// Did `authority` authorise the statement with this digest, itself or through others that it gave its word to?
+    /// Did `authority` authorise the statement with this digest, itself or through others that may sign for it?
     pub fn verify(&self, authority: &[u8], digest: &[u8], proof: &[u8]) -> Result<(), Refusal> {
-        self.says(authority, digest, proof, false, DEPTH)
+        self.signers(authority, digest, proof).map(drop)
+    }
+
+    /// The same question, and who signed.
+    pub fn signers(&self, authority: &[u8], digest: &[u8], proof: &[u8]) -> Result<Signers, Refusal> {
+        let mut pass = Pass::new(self, None);
+        pass.says(authority, digest, proof, false, DEPTH)?;
+        Ok(pass.found)
     }
 
     /// Did `authority` itself authorise the statement? For what must not be delegated.
     pub fn verify_direct(&self, authority: &[u8], digest: &[u8], proof: &[u8]) -> Result<(), Refusal> {
-        self.says(authority, digest, proof, true, DEPTH)
+        Pass::new(self, None).says(authority, digest, proof, true, DEPTH)
     }
 
-    fn says(&self, a: &[u8], m: &[u8], proof: &[u8], direct: bool, depth: u32) -> Result<(), Refusal> {
+    /// Whether a proof still counts that was accepted before. This is cheap, because it checks no signature.
+    pub(crate) fn still(&self, a: &[u8], digest: &[u8], proof: &[u8], before: &Signers) -> Result<(), Refusal> {
+        Pass::new(self, Some(before)).says(a, digest, proof, false, DEPTH)
+    }
+
+    /// The authority with this hash, if the memory has it.
+    fn known(&self, id: &Digest) -> Result<Vec<u8>, Refusal> {
+        self.memory.known(id).filter(|a| self.domain.id(a) == *id).ok_or(Refusal::UnknownAuthority)
+    }
+
+    /// Whether a stream still counts, apart from the proof of its opening.
+    pub(crate) fn in_force(&self, o: &Opening<'_>, stream: &Digest) -> Result<(), Refusal> {
+        if self.now < o.since || o.until < self.now {
+            return Err(Refusal::NotNow);
+        }
+        if self.memory.status(stream) == Status::Revoked {
+            return Err(Refusal::Revoked);
+        }
+        self.in_epoch(o.author, o.epoch)
+    }
+}
+
+/// One way through a proof.
+struct Pass<'w> {
+    world: &'w World<'w>,
+    /// The same proof was accepted before, and this is what was found then.
+    before: Option<&'w Signers>,
+    /// How many signatures were compared with `before`.
+    compared: usize,
+    found: Signers,
+}
+
+impl<'w> Pass<'w> {
+    fn new(world: &'w World<'w>, before: Option<&'w Signers>) -> Self {
+        let found = Signers { keys: Vec::new(), until: u64::MAX, digests: Vec::new() };
+        Pass { world, before, compared: 0, found }
+    }
+
+    fn says(&mut self, a: &[u8], m: &[u8], proof: &[u8], direct: bool, depth: u32) -> Result<(), Refusal> {
         if depth == 0 {
             return Err(Refusal::TooDeep);
         }
@@ -83,43 +140,85 @@ impl World<'_> {
             1 | 2 if direct => Err(Refusal::NotDirect),
             kind @ (1 | 2) => self.by_grant(a, m, p, kind == 1, depth),
             3 => {
-                let hash = self.domain.hash();
+                let domain = self.world.domain;
+                let hash = domain.hash();
                 let root = Way::read(&mut p, hash)?.climb(hash, run(hash, &[&[0], m]));
-                let list = self.domain.statement(Kind::List, &root).digest;
+                let list = domain.statement(Kind::List, &root).digest;
                 self.says(a, &list, p.rest(), direct, depth - 1)
             }
             _ => Err(Refusal::Malformed),
         }
     }
 
-    fn by_grant(&self, a: &[u8], m: &[u8], mut p: Cut<'_>, evidence: bool, depth: u32) -> Result<(), Refusal> {
-        let (since, until) = (p.number(8)?, p.number(8)?);
-        let grantee = &*self.shown(&mut p)?;
-        if self.now < since || until < self.now {
+    fn by_grant(&mut self, a: &[u8], m: &[u8], mut p: Cut<'_>, shows: bool, depth: u32) -> Result<(), Refusal> {
+        let w = self.world;
+        let (since, until, grantee) = (p.number(8)?, p.number(8)?, p.sized()?);
+        // In full, or only the hash.
+        let named = if grantee.is_empty() { Digest::new(p.take(w.domain.width())?)? } else { w.domain.id(grantee) };
+        if w.now < since || until < w.now {
             return Err(Refusal::NotNow);
         }
-        let id = self.domain.id(a);
-        let grant = self.domain.grant(&id, &self.domain.id(grantee), since, until, self.memory.epoch(&id));
-        match (self.memory.status(&grant), evidence) {
-            (Status::Revoked, _) => return Err(Refusal::Revoked),
-            (_, true) => self.says(a, &grant, p.sized()?, true, depth - 1)?,
-            (Status::Recorded, false) => {}
-            (Status::Unknown, false) => return Err(Refusal::NotRecorded),
+        let evidence = if shows { Some(p.sized()?) } else { None };
+        let grantor = w.domain.id(a);
+        let (epoch, keys) = (w.memory.epoch(&grantor), self.found.keys.len());
+        let mut given = |epoch| {
+            let grant = w.domain.grant(&grantor, &named, since, until, epoch);
+            self.given(a, &grant, evidence, depth - 1)
+        };
+        if let Err(e) = given(epoch) {
+            // A grant of another epoch looks like a wrong signature. If it is from the one before, from the first one
+            // or from the next one, say so.
+            let mut is_from = |other: Option<u64>| other.is_some_and(|o| given(o).is_ok());
+            return Err(match e {
+                Refusal::BadSignature | Refusal::NotRecorded
+                    if is_from(epoch.checked_sub(1)) || (epoch > 1 && is_from(Some(0))) =>
+                {
+                    Refusal::OldEpoch
+                }
+                Refusal::BadSignature if is_from(epoch.checked_add(1)) => Refusal::NewEpoch,
+                e => e,
+            });
         }
-        self.says(grantee, m, p.rest(), false, depth - 1)
+        self.found.keys.truncate(keys); // without those of the grantor
+        self.found.until = self.found.until.min(until);
+        let grantee = if grantee.is_empty() { Cow::Owned(w.known(&named)?) } else { Cow::Borrowed(grantee) };
+        self.says(&grantee, m, p.rest(), false, depth - 1)
     }
 
-    fn itself(&self, authority: &[u8], m: &[u8], mut p: Cut<'_>, direct: bool, depth: u32) -> Result<(), Refusal> {
+    /// Whether this grant was given: here is its evidence, or it was recorded.
+    fn given(&mut self, a: &[u8], grant: &Digest, evidence: Option<&[u8]>, depth: u32) -> Result<(), Refusal> {
+        match (self.world.memory.status(grant), evidence) {
+            (Status::Revoked, _) => Err(Refusal::Revoked),
+            (_, Some(evidence)) => self.says(a, grant, evidence, true, depth),
+            (Status::Recorded, None) => Ok(()),
+            (Status::Unknown, None) => Err(Refusal::NotRecorded),
+        }
+    }
+
+    fn itself(&mut self, authority: &[u8], m: &[u8], mut p: Cut<'_>, direct: bool, depth: u32) -> Result<(), Refusal> {
+        let w = self.world;
         let mut a = Cut::new(authority);
         match a.number(1)? {
             1 => {
-                let module = self.modules.key(Id::read(&mut a)?)?;
-                if module.check(a.rest(), m, p.rest()) { Ok(()) } else { Err(Refusal::BadSignature) }
+                let module = w.modules.key(Id::read(&mut a)?)?;
+                if let Some(before) = self.before {
+                    // An algorithm always gives the same answer. Only what was signed can be different now, because it
+                    // depends on the epoch of a grantor.
+                    let same = before.digests.get(self.compared).is_some_and(|d| *d == m);
+                    self.compared += 1;
+                    return if same { Ok(()) } else { Err(Refusal::OldEpoch) };
+                }
+                if !module.check(a.rest(), m, p.rest()) {
+                    return Err(Refusal::BadSignature);
+                }
+                self.found.keys.push(authority.to_vec());
+                self.found.digests.push(m.to_vec());
+                Ok(())
             }
             2 => {
-                let module = self.modules.limit(Id::read(&mut a)?)?;
+                let module = w.modules.limit(Id::read(&mut a)?)?;
                 let (params, witness) = (a.sized()?, p.sized()?);
-                let at = Moment { now: self.now, modules: self.modules };
+                let at = Moment { now: w.now, modules: w.modules };
                 if !module.allow(&at, params, m, witness) {
                     return Err(Refusal::NotAllowed);
                 }
@@ -143,37 +242,19 @@ impl World<'_> {
                 if took >= need { Ok(()) } else { Err(Refusal::TooFew) }
             }
             4 => {
-                let hash = &**self.modules.hash(Id::read(&mut a)?)?;
+                let hash = &**w.modules.hash(Id::read(&mut a)?)?;
                 let way = Way::read(&mut p, hash)?;
-                let leaf = &*self.shown(&mut p)?;
-                if *way.climb(hash, run(hash, &[&[0], leaf])) != *a.rest() {
+                let mut leaf = Cow::Borrowed(p.sized()?);
+                if leaf.is_empty() {
+                    leaf = Cow::Owned(w.known(&Digest::new(p.take(w.domain.width())?)?)?);
+                }
+                if *way.climb(hash, run(hash, &[&[0], &leaf])) != *a.rest() {
                     return Err(Refusal::NotInList);
                 }
-                self.says(leaf, m, p.rest(), direct, depth - 1)
+                self.says(&leaf, m, p.rest(), direct, depth - 1)
             }
             _ => Err(Refusal::Malformed),
         }
-    }
-
-    /// An authority inside a proof, in full or by its hash.
-    fn shown<'p>(&self, p: &mut Cut<'p>) -> Result<Cow<'p, [u8]>, Refusal> {
-        let inline = p.sized()?;
-        if !inline.is_empty() {
-            return Ok(Cow::Borrowed(inline));
-        }
-        let id = p.take(self.domain.width())?;
-        self.memory.known(id).map(Cow::Owned).ok_or(Refusal::UnknownAuthority)
-    }
-
-    /// Whether a stream still counts.
-    pub(crate) fn in_force(&self, o: &Opening<'_>, stream: &Digest) -> Result<(), Refusal> {
-        if self.now < o.since || o.until < self.now {
-            return Err(Refusal::NotNow);
-        }
-        if self.memory.status(stream) == Status::Revoked {
-            return Err(Refusal::Revoked);
-        }
-        if self.memory.epoch(o.author) == o.epoch { Ok(()) } else { Err(Refusal::OldEpoch) }
     }
 }
 

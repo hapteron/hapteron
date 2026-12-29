@@ -238,6 +238,10 @@ inductive Step
   | close (position : Nat)
   | checkpoint (first count : Nat) (last : Bool) (previous root : Bytes)
 
+/-- The checkpoint that the source makes for its next batch. -/
+def Step.after (z : Domain) (o : Bytes) (older : List Batch) (b : Batch) : Step :=
+  .checkpoint (size older) b.messages.length b.last (head z o older) ((batchTree (size older) b.messages).root z.digest)
+
 namespace Reader
 
 def new : Reader := ⟨[], [], false⟩
@@ -253,15 +257,24 @@ def ended (r : Reader) : Bool :=
     | b :: _ => b.last
     | [] => false
 
+/-- The reader after a checkpoint that did not arrive, if the next one begins at position `f`. There is only one thing
+that the missing one can have said: these are the messages before `f`, and something follows. -/
+def filled (r : Reader) (f : Nat) : Reader :=
+  let n := f - size r.batches
+  ⟨⟨r.pending.take n, false⟩ :: r.batches, r.pending.drop n, r.closed⟩
+
 /-- A message has to come at the next position. A checkpoint has to say what the reader computed itself. It may cover only
-the first of the pending messages: while the source signs, more of them are on their way. -/
+the first of the pending messages: while the source signs, more of them are on their way. If it does not follow the
+newest checkpoint that the reader has, the one between them is missing. Its digest is part of what is signed now, so
+this signature is enough for both. -/
 def step (z : Domain) (o : Bytes) (r : Reader) : Step → Option Reader
   | .data p m => if r.ended = false ∧ p = r.next then some { r with pending := r.pending ++ [m] } else none
   | .close p => if r.ended = false ∧ p = r.next then some { r with closed := true } else none
   | .checkpoint f c l v root =>
-    if r.ended = false ∧ f = size r.batches ∧ c ≤ r.pending.length ∧ (l = true → c = r.pending.length) ∧
-        v = head z o r.batches ∧ root = (batchTree f (r.pending.take c)).root z.digest then
-      some ⟨⟨r.pending.take c, l⟩ :: r.batches, r.pending.drop c, false⟩
+    let r' := if v = head z o r.batches then r else r.filled f
+    if r.ended = false ∧ f = size r'.batches ∧ c ≤ r'.pending.length ∧ (l = true → c = r'.pending.length) ∧
+        v = head z o r'.batches ∧ root = (batchTree f (r'.pending.take c)).root z.digest then
+      some ⟨⟨r'.pending.take c, l⟩ :: r'.batches, r'.pending.drop c, false⟩
     else none
 
 def run (z : Domain) (o : Bytes) (r : Reader) : List Step → Option Reader
@@ -269,6 +282,9 @@ def run (z : Domain) (o : Bytes) (r : Reader) : List Step → Option Reader
   | s :: rest => (r.step z o s).bind fun r => run z o r rest
 
 theorem next_eq (r : Reader) : r.next = r.all.length := by simp [next, all, said_length]
+
+theorem filled_all (r : Reader) (f : Nat) : (r.filled f).all = r.all := by
+  simp [filled, all, said, List.append_assoc, List.take_append_drop]
 
 theorem step_all {z : Domain} {o : Bytes} {r r' : Reader} {s : Step} (h : r.step z o s = some r') :
     (∃ m, s = .data r.next m ∧ r'.all = r.all ++ [m]) ∨ r'.all = r.all := by
@@ -285,8 +301,16 @@ theorem step_all {z : Domain} {o : Bytes} {r r' : Reader} {s : Step} (h : r.step
     · cases h
   | checkpoint f c l v root =>
     simp only [step] at h
+    generalize hr : (if v = head z o r.batches then r else r.filled f) = r₁ at h
+    have ha : r₁.all = r.all := by
+      rw [← hr]
+      split
+      · rfl
+      · exact filled_all r f
     split at h
-    · cases h; exact .inr (by simp [all, said, List.append_assoc, List.take_append_drop])
+    · cases h
+      refine .inr (.trans ?_ ha)
+      simp [all, said, List.append_assoc, List.take_append_drop]
     · cases h
 
 theorem run_all {z : Domain} {o : Bytes} {steps : List Step} {r r' : Reader} (h : r.run z o steps = some r') :
@@ -328,6 +352,43 @@ theorem tagged {z : Domain} {o : Bytes} {steps : List Step} {r : Reader} (h : ne
 /-- **After the end nothing is accepted.** -/
 theorem ended_is_final {z : Domain} {o : Bytes} {r : Reader} (h : r.ended = true) (s : Step) : r.step z o s = none := by
   cases s <;> simp [step, h]
+
+/-- What a checkpoint needs a signature for is the reader's own newest digest afterwards. This is also so if the one
+before was missing, so `signed` holds for the messages of both. -/
+theorem step_head {z : Domain} {o : Bytes} {r r' : Reader} {f c : Nat} {l : Bool} {v root : Bytes}
+    (h : r.step z o (.checkpoint f c l v root) = some r') :
+    head z o r'.batches = z.checkpoint (z.opening o) f c l v root := by
+  simp only [step] at h
+  generalize (if v = head z o r.batches then r else r.filled f) = r₁ at h
+  split at h
+  · rename_i hc
+    obtain ⟨_, hf, hl, _, hv, hroot⟩ := hc
+    cases h
+    simp only [head, headContent, List.length_take, Nat.min_eq_left hl]
+    rw [← hf, ← hroot, show z.digest.run (headContent z o r₁.batches) = v from hv.symm]
+    rfl
+  · cases h
+
+/-- **One missing checkpoint does no harm.** The source made the batches `b₂ :: b₁ :: older`. The reader got all
+messages, and perhaps some that came later, but not the checkpoint for `b₁`. The one for `b₂` brings it to where the
+source is. -/
+theorem one_missing {z : Domain} {o : Bytes} {older : List Batch} {b₁ b₂ : Batch} {more : List Bytes}
+    (hf : Fits (b₁ :: older)) (h₀ : ended ⟨older, [], false⟩ = false) (h₁ : b₁.last = false)
+    (h₂ : b₂.last = true → more = []) :
+    step z o ⟨older, b₁.messages ++ (b₂.messages ++ more), false⟩ (.after z o (b₁ :: older) b₂) =
+        some ⟨b₂ :: b₁ :: older, more, false⟩ ∨
+      Clash z.digest (headClash z o (b₁ :: older) older) := by
+  by_cases hv : head z o (b₁ :: older) = head z o older
+  · refine (one_history hf hf.2.2 hv).imp_left fun e => ?_
+    have := congrArg List.length e
+    simp at this
+  · have hb : (⟨b₁.messages, false⟩ : Batch) = b₁ := by rw [← h₁]
+    have he : ended ⟨older, b₁.messages ++ (b₂.messages ++ more), false⟩ = false := h₀
+    have hr : filled ⟨older, b₁.messages ++ (b₂.messages ++ more), false⟩ (size (b₁ :: older)) =
+        ⟨b₁ :: older, b₂.messages ++ more, false⟩ := by simp [filled, size, hb]
+    refine .inl ?_
+    simp only [Step.after, step, ite_eq_right hv, hr, he]
+    simpa using h₂
 
 theorem said_drop (H : List Batch) (k : Nat) : said (H.drop k) <+: said H := by
   induction H generalizing k with
@@ -429,6 +490,193 @@ theorem at_most_once {w w' w'' : Window} {p : Nat} (h : w.accept p = some w') (h
   simp [accept, this]
 
 end Window
+
+/-! ### Without a key
+
+Then each message shows its way to a checkpoint. A reader keeps the checkpoints with the highest positions, and for each
+of them the positions that were read. -/
+
+/-- A checkpoint whose signature was checked, and the positions that were read. -/
+structure Signed where
+  first : Nat
+  count : Nat
+  root : Bytes
+  used : List Nat
+
+namespace Signed
+
+/-- How many are kept. -/
+def keep : Nat := 8
+
+def covers (c : Signed) (p : Nat) : Bool := decide (c.first ≤ p) && decide (p < c.first + c.count)
+
+/-- Put a checkpoint in its place among those that are kept, the highest positions first. There are `n` places, so the
+lowest one may have to go, and a checkpoint that is below all of them comes too late: nobody knows any more which of its
+positions were read. Two checkpoints for one position cannot both be kept, and nor can two copies of one. -/
+def place (c : Signed) : Nat → List Signed → Option (List Signed)
+  | 0, _ => none
+  | _ + 1, [] => some [c]
+  | n + 1, x :: lower =>
+    if x.first + x.count ≤ c.first then some (c :: (x :: lower).take n)
+    else if c.first + c.count ≤ x.first then (c.place n lower).map (x :: ·)
+    else none
+
+/-- Position `p` is read. -/
+def read (p : Nat) (cs : List Signed) : List Signed :=
+  cs.map fun c => if c.covers p then { c with used := p :: c.used } else c
+
+/-- Each one ends before the one in front of it begins. -/
+def Sorted (cs : List Signed) : Prop := cs.Pairwise fun x y => y.first + y.count ≤ x.first
+
+/-- Position `p` was read. It stays marked as long as its checkpoint is kept. After that all places are taken by higher
+ones. -/
+def Spent (p n : Nat) (cs : List Signed) : Prop :=
+  (∀ c ∈ cs, c.covers p = true → p ∈ c.used) ∧
+    ((∃ c ∈ cs, c.covers p = true) ∨ (n ≤ cs.length ∧ ∀ c ∈ cs, p < c.first))
+
+theorem covers_iff {c : Signed} {p : Nat} : c.covers p = true ↔ c.first ≤ p ∧ p < c.first + c.count := by simp [covers]
+
+/-- The places that are kept stay sorted, and nothing else gets into them. -/
+theorem place_sorted {c : Signed} {n : Nat} {cs cs' : List Signed} (h : c.place n cs = some cs') (hs : Sorted cs) :
+    Sorted cs' ∧ ∀ x ∈ cs', x = c ∨ x ∈ cs := by
+  induction cs generalizing n cs' with
+  | nil =>
+    cases n with
+    | zero => cases h
+    | succ n => cases h; exact ⟨List.pairwise_singleton _ _, by simp⟩
+  | cons x lower ih =>
+    cases n with
+    | zero => cases h
+    | succ n =>
+      simp only [place] at h
+      split at h
+      · rename_i hx
+        cases h
+        have hsub : ((x :: lower).take n).Sublist (x :: lower) := List.take_sublist _ _
+        refine ⟨List.pairwise_cons.mpr ⟨fun y hy => ?_, hs.sublist hsub⟩, fun y hy => ?_⟩
+        · rcases List.mem_cons.mp (hsub.subset hy) with rfl | hy
+          · exact hx
+          · have := (List.pairwise_cons.mp hs).1 y hy; omega
+        · exact (List.mem_cons.mp hy).imp_right (hsub.subset ·)
+      split at h
+      · rename_i hx
+        obtain ⟨rest, hr, rfl⟩ := Option.map_eq_some_iff.mp h
+        obtain ⟨h1, h2⟩ := ih hr (List.pairwise_cons.mp hs).2
+        refine ⟨List.pairwise_cons.mpr ⟨fun y hy => ?_, h1⟩, fun y hy => ?_⟩
+        · rcases h2 y hy with rfl | hy
+          · exact hx
+          · exact (List.pairwise_cons.mp hs).1 y hy
+        · rcases List.mem_cons.mp hy with rfl | hy
+          · exact .inr (List.mem_cons_self ..)
+          · exact (h2 y hy).imp_right (List.mem_cons_of_mem _)
+      · cases h
+
+theorem place_spent {c : Signed} {p n : Nat} {cs cs' : List Signed} (h : c.place n cs = some cs') (hs : Sorted cs)
+    (hp : Spent p n cs) : Spent p n cs' := by
+  induction cs generalizing n cs' with
+  | nil =>
+    cases n with
+    | zero => cases h
+    | succ n => rcases hp.2 with ⟨x, hx, _⟩ | ⟨hn, _⟩ <;> simp at *
+  | cons x lower ih =>
+    cases n with
+    | zero => cases h
+    | succ n =>
+      have hs' := List.pairwise_cons.mp hs
+      simp only [place] at h
+      split at h
+      · rename_i hx
+        cases h
+        have hsub := List.take_subset n (x :: lower)
+        have hc : p < c.first := by
+          rcases hp.2 with ⟨y, hy, hyp⟩ | ⟨_, hall⟩
+          · have := (covers_iff.mp hyp).2
+            rcases List.mem_cons.mp hy with rfl | hy
+            · omega
+            · have := hs'.1 y hy; omega
+          · have := hall x (List.mem_cons_self ..); omega
+        refine ⟨fun y hy hyp => ?_, ?_⟩
+        · rcases List.mem_cons.mp hy with rfl | hy
+          · have := (covers_iff.mp hyp).1; omega
+          · exact hp.1 y (hsub hy) hyp
+        · rcases hp.2 with ⟨y, hy, hyp⟩ | ⟨hn, hall⟩
+          · by_cases hm : y ∈ (x :: lower).take n
+            · exact .inl ⟨y, List.mem_cons_of_mem _ hm, hyp⟩
+            · have hd : y ∈ (x :: lower).drop n := by
+                rw [← List.take_append_drop n (x :: lower), List.mem_append] at hy
+                exact hy.resolve_left hm
+              have hn : n < (x :: lower).length := Classical.byContradiction fun hc => by
+                rw [List.drop_eq_nil_of_le (by omega)] at hd; cases hd
+              refine .inr ⟨by rw [List.length_cons, List.length_take]; omega, fun z hz => ?_⟩
+              rcases List.mem_cons.mp hz with rfl | hz
+              · exact hc
+              · have hs := hs
+                rw [Sorted, ← List.take_append_drop n (x :: lower), List.pairwise_append] at hs
+                have := hs.2.2 z hz y hd
+                have := (covers_iff.mp hyp).2
+                omega
+          · refine .inr ⟨by rw [List.length_cons, List.length_take]; omega, fun z hz => ?_⟩
+            rcases List.mem_cons.mp hz with rfl | hz
+            · exact hc
+            · exact hall z (hsub hz)
+      split at h
+      · rename_i hx
+        obtain ⟨rest, hr, rfl⟩ := Option.map_eq_some_iff.mp h
+        have lift : p < x.first → Spent p n lower → Spent p (n + 1) (x :: rest) := by
+          intro hpx hl
+          obtain ⟨h1, h2⟩ := ih hr hs'.2 hl
+          refine ⟨fun y hy hyp => ?_, ?_⟩
+          · rcases List.mem_cons.mp hy with rfl | hy
+            · exact hp.1 y (List.mem_cons_self ..) hyp
+            · exact h1 y hy hyp
+          · refine h2.imp (fun ⟨y, hy, hyp⟩ => ⟨y, List.mem_cons_of_mem _ hy, hyp⟩) fun ⟨hn, hall⟩ => ?_
+            refine ⟨by rw [List.length_cons]; omega, fun y hy => ?_⟩
+            rcases List.mem_cons.mp hy with rfl | hy
+            · exact hpx
+            · exact hall y hy
+        have h1 : ∀ y ∈ lower, y.covers p = true → p ∈ y.used := fun y hy => hp.1 y (List.mem_cons_of_mem _ hy)
+        rcases hp.2 with ⟨y, hy, hyp⟩ | ⟨hn, hall⟩
+        · rcases List.mem_cons.mp hy with rfl | hy
+          · refine ⟨fun z hz hzp => ?_, .inl ⟨y, List.mem_cons_self .., hyp⟩⟩
+            rcases List.mem_cons.mp hz with rfl | hz
+            · exact hp.1 z (List.mem_cons_self ..) hyp
+            · rcases (place_sorted hr hs'.2).2 z hz with rfl | hz
+              · have := covers_iff.mp hyp; have := covers_iff.mp hzp; omega
+              · exact h1 z hz hzp
+          · have := hs'.1 y hy
+            have := covers_iff.mp hyp
+            exact lift (by omega) ⟨h1, .inl ⟨y, hy, hyp⟩⟩
+        · exact lift (hall x (List.mem_cons_self ..))
+            ⟨h1, .inr ⟨by rw [List.length_cons] at hn; omega, fun y hy => hall y (List.mem_cons_of_mem _ hy)⟩⟩
+      · cases h
+
+theorem read_sorted {p : Nat} {cs : List Signed} (h : Sorted cs) : Sorted (read p cs) := by
+  refine List.pairwise_map.mpr (h.imp fun {x y} hxy => ?_)
+  split <;> split <;> exact hxy
+
+theorem read_spent {p n : Nat} {cs : List Signed} (h : ∃ c ∈ cs, c.covers p = true) : Spent p n (read p cs) := by
+  obtain ⟨c, hc, hp⟩ := h
+  refine ⟨fun x hx hxp => ?_, .inl ⟨{ c with used := p :: c.used }, List.mem_map.mpr ⟨c, hc, ite_eq_left hp⟩, hp⟩⟩
+  obtain ⟨y, _, rfl⟩ := List.mem_map.mp hx
+  by_cases hy : y.covers p = true
+  · simp [hy]
+  · simp [hy] at hxp
+
+theorem read_stays {p q n : Nat} {cs : List Signed} (h : Spent q n cs) : Spent q n (read p cs) := by
+  have same : ∀ x : Signed, (if x.covers p then { x with used := p :: x.used } else x).covers q = x.covers q := by
+    intro x; split <;> rfl
+  refine ⟨fun x hx hxq => ?_, ?_⟩
+  · obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+    have := h.1 y hy (by rwa [same] at hxq)
+    split
+    · exact List.mem_cons_of_mem _ this
+    · exact this
+  · refine h.2.imp (fun ⟨x, hx, hxq⟩ => ⟨_, List.mem_map.mpr ⟨x, hx, rfl⟩, by rwa [same]⟩) fun ⟨hn, hall⟩ => ?_
+    refine ⟨by rwa [read, List.length_map], fun x hx => ?_⟩
+    obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+    split <;> exact hall y hy
+
+end Signed
 
 /-! ## Tags convince the reader and nobody else -/
 

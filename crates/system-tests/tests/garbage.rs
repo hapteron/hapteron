@@ -44,7 +44,7 @@ fn damaged_input_is_refused() {
         let order = if round % 2 == 0 { Order::Every } else { Order::Any };
         let window = if seal.is_some() && order == Order::Any { 0 } else { 40 };
         let offers = seal.map(|s| (Id::Number(s), Id::Number(X_WING)));
-        let i = Invitation::new(&d, &modules, Some(&me), 9, [0; 32], offers.as_slice()).unwrap();
+        let i = Invitation::new(&w, Some(&me), 9, [0; 32], offers.as_slice()).unwrap();
         for _ in 0..50 {
             let mut f = damage(&mut dice, i.frame());
             fix_length(&mut f);
@@ -52,9 +52,27 @@ fn damaged_input_is_refused() {
             assert_eq!(Asked::read(&d, &f).and_then(|a| a.accept(&w)).is_ok(), fine);
         }
         let answer = Asked::read(&d, i.frame()).unwrap().accept(&w).unwrap();
-        let grant = Delegate::new(&d, &author, Box::new(key(ED25519)), 0, 9, 0).unwrap();
+        let helper = key(ED25519);
+        let grant = Grant::new(&w, &author, helper.authority(), 0, 9).unwrap();
+        let what = grant.frame().unwrap();
+        let ends =
+            [Revocation::new(&d, &author, &what), Revocation::all(&w, &author)].map(|r| r.unwrap().frame().unwrap());
+        for f in ends.iter().chain([&what]) {
+            let ask = |f: &[u8]| match Header::read(f)?.ok_or(Refusal::Malformed)?.kind {
+                Type::Grant => w.check_grant(&Grant::read(f)?),
+                _ => w.revoke(&Revocation::read(f)?).map(drop),
+            };
+            assert_eq!(ask(f), Ok(()));
+            for _ in 0..50 {
+                let mut changed = damage(&mut dice, f);
+                fix_length(&mut changed);
+                assert_eq!(ask(&changed).is_ok(), changed == *f);
+                let _ = Revocation::unsigned(&d, author.authority(), &changed);
+            }
+        }
+        let grant = Delegate::new(&grant, Box::new(helper)).unwrap();
         let t = Terms { signer: Some(worker.authority()), introduce: true, ..terms(order, window) };
-        let (mut source, open) = Source::open(&d, &grant, &t, Some(answer)).unwrap();
+        let (mut source, open) = Source::open(&w, &grant, &t, Some(answer)).unwrap();
         let expect = Expect {
             author: Author::Known(author.authority()),
             me: Some(me.authority()),
@@ -82,7 +100,7 @@ fn damaged_input_is_refused() {
         if window > 0 {
             let batch = source.cut(false).unwrap();
             let proof = worker.prove(&batch.statement()).unwrap();
-            frames.push(source.checkpoint(&batch, &proof).unwrap());
+            frames.push(source.checkpoint(&w, &batch, &proof).unwrap());
             if frames.len() == 1 {
                 for (p, m) in messages.iter().enumerate() {
                     let mut f = vec![0; m.len() + batch.overhead()];

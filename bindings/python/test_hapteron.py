@@ -84,6 +84,8 @@ class Proofs(Tests):
 
     def test_keys(self):
         for algorithm in [ML_DSA_44, ML_DSA_65, ML_DSA_87, ED25519, P256]:
+            with self.refused("not a key for this algorithm"):
+                Key(algorithm, b"x")
             private = Key.new_private(algorithm)
             key = Key(algorithm, private)
             self.assertEqual(key.authority, Key(algorithm, private).authority)
@@ -123,6 +125,8 @@ class Proofs(Tests):
         self.assertEqual(len(done), 320)
         for content, proof in done:
             self.verify(key.authority, proof, content=content)
+        with self.refused("the signer works for another place"):
+            key.prove(Place("elsewhere"), MESSAGE, b"x")
 
     def test_groups(self):
         both, any_of = Group(2, [self.main, self.other]), Group(1, [self.main.authority, self.other])
@@ -136,39 +140,121 @@ class Proofs(Tests):
     def test_grants(self):
         worker = Limited(self.place, MESSAGE, self.other)
         g = grant(self.place, self.main, worker.authority, 50, 150)
+        self.assertEqual(Grant.read(g), (self.main.authority, worker.authority, 50, 150, 0))
+        self.assertEqual(Header.read(g), (len(g), FRAME_GRANT, False, b"", 0))
         shown, short = Granted(g, worker), Granted(g, worker, recorded=True)
         self.verify(self.main.authority, shown.prove(self.place, MESSAGE, b"x"))
         with self.refused("outside a restriction"):
             self.verify(self.main.authority, shown.prove(self.place, OPEN, b"x"), kind=OPEN)
-        with self.assertRaises(Refused):
+        with self.refused("not the key that was expected"):
+            Granted(g, self.other)
+        with self.refused("not recorded"):
             self.verify(self.main.authority, short.prove(self.place, MESSAGE, b"x"))
         self.place.record(g)
         self.verify(self.main.authority, short.prove(self.place, MESSAGE, b"x"))
         self.assertLess(len(short.prove(self.place, MESSAGE, b"x")), 200)
-        self.place.set_time(151)
-        with self.refused("too early or too late"):
-            self.verify(self.main.authority, shown.prove(self.place, MESSAGE, b"x"))
+        # a proof that was made without knowing about the grant
+        finished = worker.prove(self.place, MESSAGE, b"x")
+        self.verify(self.main.authority, granted_proof(self.place, g, finished))
+        proof = short.prove(self.place, MESSAGE, b"x")
+        for now, fine in [(49, False), (50, True), (150, True), (151, False)]:
+            self.place.set_time(now)
+            for ask in [lambda: self.place.check_grant(g), lambda: self.verify(self.main.authority, proof)]:
+                with contextlib.nullcontext() if fine else self.refused("too early or too late"):
+                    ask()
         self.place.set_time(100)
-        with self.assertRaises(Refused):
-            self.place.revoke(self.main.authority, GRANT, g.content, revocation(self.place, self.other, GRANT, g.content))
-        self.place.revoke(self.main.authority, GRANT, g.content, revocation(self.place, self.main, GRANT, g.content))
+        with self.refused("opened by somebody else"):
+            revocation(self.place, self.other, g)
+        r = revocation(self.place, self.main, g)
+        self.assertEqual(revocation_author(r), self.main.authority)
+        with self.refused("malformed bytes"):
+            revocation_author(g)
+        with self.refused("invalid signature"):
+            self.place.revoke(r[:-1] + bytes([r[-1] ^ 1]))
+        for _ in range(2):
+            self.place.revoke(r)
+        for ask in [lambda: self.place.check_grant(g), lambda: self.place.record(g)]:
+            with self.refused("revoked"):
+                ask()
         for signer in [shown, short]:
             with self.refused("revoked"):
                 self.verify(self.main.authority, signer.prove(self.place, MESSAGE, b"x"))
 
     def test_the_end_of_everything(self):
         with tempfile.TemporaryDirectory() as d:
+            store = os.path.join(d, "store")
             for time_ in range(3):
-                place = Place("test", store=os.path.join(d, "store"))
-                place.set_time(100)
+                place, elsewhere = Place("test", store=store), Place("test", store=store)
+                [p.set_time(100) for p in [place, elsewhere]]
                 if time_ == 0:
                     before = Granted(grant(place, self.main, self.other.authority, 0, 200), self.other)
                     place.verify(self.main.authority, MESSAGE, b"x", before.prove(place, MESSAGE, b"x"))
-                    place.revoke_all(self.main.authority, revocation_of_all(place, self.main))
-                with self.assertRaises(Refused):
+                    place.revoke(revocation_of_all(place, self.main))
+                with self.refused("the author has ended all grants and streams of this epoch"):
                     place.verify(self.main.authority, MESSAGE, b"x", before.prove(place, MESSAGE, b"x"))
-                after = Granted(grant(place, self.main, self.other.authority, 0, 200), self.other)
-                place.verify(self.main.authority, MESSAGE, b"x", after.prove(place, MESSAGE, b"x"))
+                g = grant(place, self.main, self.other.authority, 0, 200)
+                self.assertEqual(Grant.read(g).epoch, 1)
+                proof = Granted(g, self.other).prove(place, MESSAGE, b"x")
+                time.sleep(0.15)  # a place looks into the file ten times a second
+                elsewhere.verify(self.main.authority, MESSAGE, b"x", proof)
+                with self.refused("the author has ended an epoch, and nobody told this place"):
+                    self.verify(self.main.authority, proof)
+                # a single message goes on to count
+                place.verify(self.main.authority, MESSAGE, b"x", self.main.prove(place, MESSAGE, b"x"))
+
+    def test_who_signed(self):
+        third = Key.generate(P256)
+        group = Group(2, [self.other, self.main.authority, third])
+        signer = Granted(grant(self.place, self.main, group.authority, 0, 150), group)
+        digest = self.place.digest(MESSAGE, b"x")
+        ask = lambda s: self.place.verify_digest(s.authority, digest, s.prove(self.place, MESSAGE, b"x"))
+        self.assertEqual(ask(self.main), ([self.main.authority], 2**64 - 1))
+        self.assertEqual(ask(signer), ([self.other.authority, third.authority], 150))
+        with self.refused("invalid signature"):
+            self.place.verify_digest(self.main.authority, digest, self.main.prove(self.place, MESSAGE, b"y"))
+
+    def test_a_content_in_pieces(self):
+        digester, content = Digester(self.place, MESSAGE), os.urandom(100_000)
+        for i in range(0, len(content), 999):
+            digester.add(content[i : i + 999])
+        digest = digester.finish()
+        self.assertEqual(digest, self.place.digest(MESSAGE, content))
+        self.verify(self.main.authority, self.main.prove_digest(digest), content=content)
+        with self.assertRaises(ValueError):
+            digester.finish()
+        with self.refused("an argument is missing or wrong"):
+            digester.add(b"")
+        shared = Key.generate(ML_DSA_65).shared(self.place)
+        with self.refused("an argument is missing or wrong"):
+            shared.prove_digest(digest)
+
+    def test_what_does_not_fit(self):
+        k, p = self.main, self.place
+        for wrong in [
+            lambda: p.set_time(-1),
+            lambda: p.set_time(1 << 63),
+            lambda: grant(p, k, b"x", -1, 200),
+            lambda: grant(p, k, b"x", 0, -1),
+            lambda: Source(p, k, -1),
+            lambda: Source(p, k, 200, since=-1),
+            lambda: Source(p, k, 200, window=1 << 32),
+            lambda: Source(p, k, 200, order=256),
+            lambda: Invitation(p, k, -1),
+            lambda: threshold(-1, [k.authority]),
+            lambda: k.prove(p, MESSAGE + 256, b"x"),
+            lambda: k.shared(p, -1),
+        ]:
+            with self.assertRaises(ValueError):
+                wrong()
+        for wrong in [lambda: k.prove(p, MESSAGE, 5), lambda: k.prove(p, MESSAGE, "x"), lambda: p.set_time(1.5)]:
+            with self.assertRaises(TypeError):
+                wrong()
+        with self.refused("an authority that anybody or nobody could satisfy"):
+            threshold(257, [k.authority])
+        for wrong in [lambda: grant(p, k, b"x", 0, 99), lambda: Source(p, k, 99), lambda: Invitation(p, k, 99)]:
+            with self.refused("too early or too late"):
+                wrong()
+        self.verify(k.authority, k.prove(p, MESSAGE, bytearray(b"x")), content=memoryview(b"x"))
 
 
 class Streams(Tests):
@@ -181,6 +267,8 @@ class Streams(Tests):
         more = dict(me=self.other.authority, invitation=invitation, keep=10)
         reader = Reader(self.place, None, source.frame, author_id=self.place.id(author.authority), **more)
         self.assertEqual((reader.author, reader.stream, reader.label), (author.authority, source.stream, b"test"))
+        self.assertEqual((reader.signers, reader.until, source.until), ([author.authority], 200, 200))
+        self.assertEqual((reader.encrypted, source.encrypted), (seal in [AES_256_GCM, CHACHA20_POLY1305],) * 2)
         return source, reader
 
     def test_in_order(self):
@@ -203,15 +291,18 @@ class Streams(Tests):
                 self.assertEqual(reader.take(frame), (EVENT_MESSAGE if seal else EVENT_UNPROVEN, i, message))
                 with self.refused("already read"):
                     reader.take(frame)
-            reader.take(source.checkpoint(author, last=True)[0])
+            [end] = source.checkpoint(author, last=True)
+            self.assertEqual(Header.read(end), (len(end), FRAME_CHECKPOINT, True, reader.stream[:8], 100))
+            reader.take(end)
+            self.assertFalse(reader.ended)
             reader.settle()
-            self.assertEqual(reader.proven, 120)
+            self.assertEqual((reader.proven, reader.ended), (120, True))
             evidence = reader.evidence(77)
             check = lambda message: self.place.check_evidence(author.authority, message, evidence)
             self.assertEqual(check(b"message 77"), (77, source.stream, b"test"))
             with self.assertRaises(Refused):
                 check(b"message 78")
-            self.place.revoke(author.authority, OPEN, source.content, revocation(self.place, author, OPEN, source.content))
+            self.place.revoke(revocation(self.place, author, source.frame))
             with self.refused("revoked"):
                 check(b"message 77")
 
@@ -222,6 +313,9 @@ class Streams(Tests):
         got = sorted(reader.take(f) for f in frames)
         self.assertEqual(got[:40], [(EVENT_MESSAGE, i, b"%d" % i) for i in range(40)])
         self.assertEqual(got[40].kind, EVENT_END)
+        self.assertTrue(reader.ended)
+        with self.refused("not possible with this kind of stream"):
+            source.checkpoint(self.main)
         with self.assertRaises(Refused):
             reader.take(frames[0])
 
@@ -240,6 +334,44 @@ class Streams(Tests):
             self.assertEqual((e.kind, e.message), (EVENT_MESSAGE, b"%d" % e.position))
             evidence = reader.evidence(e.position, f)
             self.assertEqual(self.place.check_evidence(self.main.authority, e.message, evidence).position, e.position)
+        with self.refused("already read"):
+            reader.take(checkpoint)
+        with self.refused("not possible with this kind of stream"):
+            source.data(b"x")
+
+    def test_a_checkpoint_of_somebody_else(self):
+        for seal in [0, AES_256_GCM]:
+            source, reader = self.pair(seal)
+            reader.take(source.data(b"a"))
+            with self.refused("invalid signature"):
+                source.checkpoint(self.other)
+            source.cut()
+            with self.refused("invalid signature"):
+                source.confirm(self.main.prove(self.place, MESSAGE, b"x"))
+            source.put_back()
+            [reader.take(f) for f in source.checkpoint(self.main)]
+            reader.settle()
+            self.assertEqual(reader.proven, 1)
+
+    def test_with_a_grant(self):
+        g = grant(self.place, self.main, self.other.authority, 0, 150)
+        source, reader = Source(self.place, Granted(g, self.other), 1000), None
+        reader = Reader(self.place, self.main.authority, source.frame)
+        self.assertEqual((source.until, reader.until, reader.signers), (150, 150, [self.other.authority]))
+        reader.take(source.data(b"a"))
+        self.place.set_time(151)
+        with self.refused("too early or too late"):
+            reader.take(source.data(b"b"))
+
+    def test_frames_one_after_another(self):
+        source, _ = self.pair(0)
+        source.data(b"x")
+        [checkpoint] = source.checkpoint(self.main)
+        self.assertIsNone(Header.read(checkpoint[:7]))
+        self.assertEqual(Header.read(checkpoint[:8]), (len(checkpoint), FRAME_CHECKPOINT, False, b"", 0))
+        self.assertEqual(Header.read(checkpoint + b"more"), (len(checkpoint), FRAME_CHECKPOINT, False, source.stream[:8], 0))
+        with self.refused("malformed bytes"):
+            Header.read(b"nothing of this kind")
 
     def test_signing_somewhere_else(self):
         source, reader = self.pair(0)
@@ -286,6 +418,14 @@ class OtherProcess(unittest.TestCase):
                 place.verify(signer.authority, MESSAGE, b"x", signer.prove(place, MESSAGE, b"x"))
                 with self.assertRaisesRegex(Refused, "outside a restriction"):
                     signer.prove(place, REVOKE, b"x")
+                with self.assertRaisesRegex(Refused, "the signer works for another place"):
+                    signer.prove(Place("elsewhere"), MESSAGE, b"x")
+                # the same key, but without lists: each proof has one byte more than the signature
+                alone = Key.remote(socket, "main", alone=True)
+                self.assertEqual({len(p) for p in prove_all(place, alone, MESSAGE, [b"a", b"b", b"c"])}, {3310})
+                self.assertEqual(Key.open(key).authority, signer.authority)
+                with self.assertRaisesRegex(Refused, "a file or a socket cannot be used"):
+                    Key.open(key + "s")
                 source = Source(place, signer, int(time.time()) + 60)
                 reader = Reader(place, signer.authority, source.frame)
                 for i in range(1000):
@@ -297,7 +437,7 @@ class OtherProcess(unittest.TestCase):
                 for content, proof in zip(contents, prove_all(place, signer, MESSAGE, contents)):
                     place.verify(signer.authority, MESSAGE, content, proof)
                 stat = subprocess.check_output([tool, "stat", socket], text=True)
-                self.assertIn("503  statements", stat)
+                self.assertIn("507  statements", stat)
                 self.assertIn("refused: outside a restriction", stat)
                 # the same with the command line tool
                 for name, content in [("message", b"hello"), ("other", b"hallo")]:
@@ -305,9 +445,10 @@ class OtherProcess(unittest.TestCase):
                         f.write(content)
                 message, other, proof = [os.path.join(d, n) for n in ["message", "other", "proof"]]
                 subprocess.check_call([tool, "sign", "test", f"{socket}#main", message, proof])
-                self.assertEqual(subprocess.check_output([tool, "verify", "test", authority, message, proof]), b"valid\n")
+                said = subprocess.check_output([tool, "verify", "test", authority, message, proof])
+                self.assertEqual(said.split(b"\n")[0], b"valid")
                 bad = subprocess.run([tool, "verify", "test", authority, other, proof], capture_output=True, text=True)
-                self.assertEqual((bad.returncode, bad.stderr), (1, "invalid signature\n"))
+                self.assertEqual((bad.returncode, bad.stderr), (1, f"{proof}: invalid signature\n"))
                 with open(proof, "rb") as f:
                     place.verify(signer.authority, MESSAGE, b"hello", f.read())
             finally:

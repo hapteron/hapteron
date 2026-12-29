@@ -26,14 +26,14 @@ fn write(place: &Place, order: Order, seal: i32, window: u32) -> Outcome {
     let author = new_key(ML_DSA_65);
     let answer = Asked::read(&place.domain, &hear())?.accept(&place.world())?;
     let terms = Terms { order, window, label: b"peer", ..Terms::until(clock() + 600, hapteron_awslc::random()) };
-    let (mut source, first) = Source::open(&place.domain, &author, &terms, Some(answer))?;
+    let (mut source, first) = Source::open(&place.world(), &author, &terms, Some(answer))?;
     say(author.authority());
     say(&first);
     let apart = order == Order::Any && seal == 0;
     let mut waiting: Vec<String> = Vec::new();
     let checkpoint = |source: &mut Source, waiting: &mut Vec<String>, last| -> Outcome {
         let batch = source.cut(last)?;
-        say(&source.checkpoint(&batch, &author.prove(&batch.statement())?)?);
+        say(&source.checkpoint(&place.world(), &batch, &author.prove(&batch.statement())?)?);
         for (i, m) in waiting.drain(..).enumerate() {
             let mut frame = vec![0; m.len() + batch.overhead()];
             let n = batch.data(batch.first() + i as u64, m.as_bytes(), &mut frame)?;
@@ -68,8 +68,7 @@ fn read(place: &Place, order: Order, seal: i32, window: u32) -> Outcome {
     let me = new_key(ED25519);
     let offer = [(Id::Number(seal), Id::Number(X_WING))];
     let offers = if seal == 0 { &[][..] } else { &offer };
-    let nonce = hapteron_awslc::random();
-    let invitation = Invitation::new(&place.domain, &place.modules, Some(&me), clock() + 60, nonce, offers)?;
+    let invitation = Invitation::new(&place.world(), Some(&me), clock() + 60, hapteron_awslc::random(), offers)?;
     say(invitation.frame());
     let author = hear();
     let expect = Expect { me: Some(me.authority()), invitation: Some(&invitation), window, ..Expect::of(&author) };

@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{Digest, Refusal, Tree, bytes::put_sized};
+use crate::{Digest, Grant, Refusal, Tree, bytes::put_sized};
 
 /// For a key: its signature of the digest of the statement.
 pub fn key(signature: &[u8]) -> Vec<u8> {
@@ -33,25 +33,26 @@ pub fn list(list: &Tree, i: usize, member: &[u8], proof: &[u8]) -> Result<Vec<u8
     Ok(p)
 }
 
-/// For a grantor, but made by the one that got the grant. `evidence` is what the grantor signed.
-pub fn granted(grantee: &[u8], since: u64, until: u64, evidence: &[u8], proof: &[u8]) -> Result<Vec<u8>, Refusal> {
-    let mut p = grant(1, since, until);
-    put_sized(&mut p, grantee)?;
-    put_sized(&mut p, evidence)?;
+/// For a grantor, but made by the one that got the grant.
+pub fn granted(grant: &Grant, proof: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let mut p = times(1, grant.since, grant.until);
+    put_sized(&mut p, &grant.grantee)?;
+    put_sized(&mut p, &grant.evidence)?;
     p.extend_from_slice(proof);
     Ok(p)
 }
 
-/// The same for verifiers that recorded the grant and know the grantee, so that neither has to be shown.
+/// The same for verifiers that have recorded the grant, so that it need not be shown. `grantee` is the hash of the
+/// grantee.
 pub fn recorded(grantee: &Digest, since: u64, until: u64, proof: &[u8]) -> Vec<u8> {
-    let mut p = grant(2, since, until);
+    let mut p = times(2, since, until);
     p.extend_from_slice(&[0; 3]);
     p.extend_from_slice(grantee);
     p.extend_from_slice(proof);
     p
 }
 
-fn grant(form: u8, since: u64, until: u64) -> Vec<u8> {
+fn times(form: u8, since: u64, until: u64) -> Vec<u8> {
     let mut p = alloc::vec![form];
     p.extend_from_slice(&since.to_be_bytes());
     p.extend_from_slice(&until.to_be_bytes());

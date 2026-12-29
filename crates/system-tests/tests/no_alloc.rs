@@ -44,9 +44,9 @@ fn messages_are_free_of_allocations() {
                 if seal.is_none() && t.window == 0 {
                     continue;
                 }
-                let i = Invitation::new(&d, &modules, Some(&me), 9, [0; 32], offers.as_slice()).unwrap();
+                let i = Invitation::new(&w, Some(&me), 9, [0; 32], offers.as_slice()).unwrap();
                 let answer = Asked::read(&d, i.frame()).unwrap().accept(&w).unwrap();
-                let (mut source, open) = Source::open(&d, &me, &t, Some(answer)).unwrap();
+                let (mut source, open) = Source::open(&w, &me, &t, Some(answer)).unwrap();
                 let author = Author::Known(me.authority());
                 let e = Expect { author, me: Some(me.authority()), invitation: Some(&i), window: 64 };
                 let mut reader = Reader::open(&w, &e, &open).unwrap();
@@ -62,7 +62,7 @@ fn messages_are_free_of_allocations() {
                     if t.window > 0 {
                         let batch = source.cut(false).unwrap();
                         let proof = me.prove(&batch.statement()).unwrap();
-                        let mut f = source.checkpoint(&batch, &proof).unwrap();
+                        let mut f = source.checkpoint(&w, &batch, &proof).unwrap();
                         let Ok(Event::Checkpoint(c)) = reader.take(&w, &mut f) else { panic!() };
                         reader.settle(&w, &[c]).unwrap();
                     }
@@ -70,7 +70,7 @@ fn messages_are_free_of_allocations() {
             }
         }
         // the fourth kind: each message shows its way to a checkpoint
-        let (mut source, open) = Source::open(&d, &me, &terms(Order::Any, 64), None).unwrap();
+        let (mut source, open) = Source::open(&w, &me, &terms(Order::Any, 64), None).unwrap();
         let e = Expect { author: Author::Known(me.authority()), me: None, invitation: None, window: 64 };
         let mut reader = Reader::open(&w, &e, &open).unwrap();
         for round in 0..3 {
@@ -78,7 +78,7 @@ fn messages_are_free_of_allocations() {
             assert!(round == 0 || n == 0);
             let batch = source.cut(false).unwrap();
             let proof = me.prove(&batch.statement()).unwrap();
-            let mut f = source.checkpoint(&batch, &proof).unwrap();
+            let mut f = source.checkpoint(&w, &batch, &proof).unwrap();
             let Ok(Event::Checkpoint(c)) = reader.take(&w, &mut f) else { panic!() };
             reader.settle(&w, &[c]).unwrap();
             let mut frame = [0; 400];

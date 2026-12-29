@@ -20,7 +20,8 @@ pub enum Received<'f> {
         /// What the source is supposed to have said.
         content: &'f [u8],
     },
-    /// A checkpoint. Its signature is being checked. Keep it if you want to prove messages to somebody else later.
+    /// A checkpoint. Its signature is being checked. Keep it if you want to prove messages to somebody else later. If
+    /// several of them wait, only the newest signature is checked, so ask [`Claim::check`] before you rely on another one.
     Checkpoint(Arc<Claim>),
     /// The source says that nothing follows.
     End,
@@ -69,14 +70,16 @@ impl Follower {
         })
     }
 
-    /// Learn from checks that are done, and start the next one. If a checkpoint turned out to be wrong, this says why.
-    /// Then nothing that was built on it counts, and a stream in order usually has to be opened again.
+    /// Learn from checks that are done, and start the next one. If the signature of a checkpoint was wrong, this says why.
+    /// That does no harm, because the next checkpoint proves the same messages. If two in a row are missing or wrong, a
+    /// stream in order cannot go on, and has to be opened again.
     pub fn poll(&mut self) -> Result<(), Refusal> {
         let Some(result) = self.checking.as_mut().and_then(Ticket::take) else { return Ok(()) };
         self.learn(result)
     }
 
-    /// Wait until every checkpoint that arrived is checked.
+    /// Wait until every checkpoint that arrived is checked. If there is an error, some may be left: see
+    /// [`poll`](Follower::poll).
     pub fn wait(&mut self) -> Result<(), Refusal> {
         while let Some(t) = &mut self.checking {
             let result = t.wait_again();

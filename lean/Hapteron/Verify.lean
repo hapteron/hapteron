@@ -9,8 +9,8 @@ algorithm, on the clock or on stored state comes in through `World`.
 
 A proof follows the form of the authority. Two more things can happen at any point, and both make one expensive
 signature serve many messages. An authority may have authorised a *list* of statements at once: then the proof shows
-the way from the statement to the root of the list. And it may have *given* its word to another authority for a period
-of time: then whatever the other one authorises counts as authorised by the first.
+the way from the statement to the root of the list. And it may have signed a *grant*, which lets another authority sign
+for it for a period of time: then whatever the other one authorises counts as authorised by the first.
 -/
 
 namespace Hapteron
@@ -52,14 +52,14 @@ def statement (z : Domain) (kind : UInt8) (fields : Bytes) : Bytes := z.digest.r
 def grantFields (grantor grantee : Bytes) (since till epoch : Nat) : Bytes :=
   grantor ++ (grantee ++ (be 8 since ++ (be 8 till ++ be 8 epoch)))
 
-/-- "I give my word to this one, from then to then." -/
+/-- "This one may sign for me, from then to then." -/
 def grant (z : Domain) (grantor grantee : Bytes) (since till epoch : Nat) : Bytes :=
   z.statement 1 (grantFields grantor grantee since till epoch)
 
 /-- "This grant is over." -/
 def revoke (z : Domain) (grant : Bytes) : Bytes := z.statement 2 grant
 
-/-- "All my grants are over." -/
+/-- "All my grants and streams up to this epoch are over." -/
 def revokeAll (z : Domain) (grantor : Bytes) (epoch : Nat) : Bytes := z.statement 3 (grantor ++ be 8 epoch)
 
 /-- "Every statement in this list." The list is known by the root of its tree. -/
@@ -101,7 +101,7 @@ inductive Proof
   /-- One entry per member, empty for those that did not take part. -/
   | threshold (parts : List (Option Proof))
   | tree (path : Path) (leaf : Authority) (inner : Proof)
-  /-- The authority gave its word to `grantee`: here is the evidence, and the grantee's proof. -/
+  /-- The authority signed a grant for `grantee`: here is the evidence, and the grantee's proof. -/
   | given (grantee : Authority) (since till : Nat) (evidence inner : Proof)
   /-- The same, where the evidence was checked before and the domain remembers it. -/
   | recorded (grantee : Authority) (since till : Nat) (inner : Proof)

@@ -1,5 +1,5 @@
 use aws_lc_rs::digest::{Algorithm, Context, SHA256, SHA384, SHA512, digest};
-use hapteron::Hash;
+use hapteron::{Hash, Hashing};
 
 /// SHA-2.
 #[derive(Clone, Copy, Debug)]
@@ -46,5 +46,20 @@ impl Hash for Sha {
             }
         };
         out.copy_from_slice(d.as_ref());
+    }
+
+    fn start(&self) -> Box<dyn Hashing> {
+        Box::new(Pieces(Context::new(self.algorithm())))
+    }
+}
+
+struct Pieces(Context);
+
+impl Hashing for Pieces {
+    fn add(&mut self, piece: &[u8]) {
+        self.0.update(piece);
+    }
+    fn finish(self: Box<Self>, out: &mut [u8]) {
+        out.copy_from_slice(self.0.finish().as_ref());
     }
 }

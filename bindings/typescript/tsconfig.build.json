@@ -5,6 +5,7 @@
     "rewriteRelativeImportExtensions": true,
     "noEmit": false,
     "declaration": true,
+    "stripInternal": true,
     "rootDir": "src",
     "outDir": "dist"
   },

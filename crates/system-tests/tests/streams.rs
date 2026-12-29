@@ -37,7 +37,7 @@ impl Place {
 
     fn invite(&self, seal: i32) -> Invitation {
         let offers = [(Id::Number(seal), Id::Number(X_WING))];
-        Invitation::new(&self.domain, &self.modules, Some(&self.me), 20, hapteron_awslc::random(), &offers).unwrap()
+        Invitation::new(&self.world(), Some(&self.me), 20, hapteron_awslc::random(), &offers).unwrap()
     }
 
     fn accept(&self, invitation: &Invitation) -> Answer {
@@ -56,20 +56,30 @@ impl Place {
     /// A stream with a key.
     fn sealed(&self, seal: i32, terms: &Terms<'_>) -> (Source, Reader) {
         let invitation = self.invite(seal);
-        let (source, open) = Source::open(&self.domain, &self.author, terms, Some(self.accept(&invitation))).unwrap();
+        let (source, open) = Source::open(&self.world(), &self.author, terms, Some(self.accept(&invitation))).unwrap();
         (source, Reader::open(&self.world(), &self.expect(Some(&invitation)), &open).unwrap())
     }
 
     /// A stream that everybody can read.
     fn public(&self, terms: &Terms<'_>) -> (Source, Reader) {
-        let (source, open) = Source::open(&self.domain, &self.author, terms, None).unwrap();
+        let (source, open) = Source::open(&self.world(), &self.author, terms, None).unwrap();
         (source, Reader::open(&self.world(), &self.expect(None), &open).unwrap())
     }
 
-    fn checkpoint(&self, source: &mut Source, last: bool) -> (Batch, Vec<u8>) {
+    fn sign(&self, source: &mut Source, last: bool) -> (Batch, Vec<u8>) {
         let batch = source.cut(last).unwrap();
         let proof = self.author.prove(&batch.statement()).unwrap();
         (batch, proof)
+    }
+
+    fn send(&self, source: &mut Source, (batch, proof): &(Batch, Vec<u8>)) -> Vec<u8> {
+        source.checkpoint(&self.world(), batch, proof).unwrap()
+    }
+
+    /// The frame of a new checkpoint.
+    fn checkpoint(&self, source: &mut Source, last: bool) -> Vec<u8> {
+        let signed = self.sign(source, last);
+        self.send(source, &signed)
     }
 }
 
@@ -78,10 +88,6 @@ fn data(source: &mut Source, m: &[u8]) -> Vec<u8> {
     let n = source.data(m, &mut frame).unwrap();
     assert_eq!(n, frame.len());
     frame
-}
-
-fn checkpoint(source: &mut Source, batch: &Batch, proof: &[u8]) -> Vec<u8> {
-    source.checkpoint(batch, proof).unwrap()
 }
 
 /// The position and the message, or the reason why there is none.
@@ -120,7 +126,7 @@ fn in_order_with_a_key() {
         for (i, f) in frames.iter().enumerate().skip(1) {
             assert_eq!(read(&mut reader, &p.world(), f), Ok((i as u64, vec![i as u8; 9])));
         }
-        assert_eq!(source.cut(false).err(), Some(Refusal::WrongForm), "there are no checkpoints");
+        assert_eq!(source.cut(false).err(), Some(Refusal::NotThisKind), "there are no checkpoints");
         let mut end = vec![0; source.overhead()];
         source.end(&mut end).unwrap();
         assert!(matches!(reader.take(&p.world(), &mut end), Ok(Event::End)));
@@ -137,31 +143,31 @@ fn in_order_for_everybody() {
     for f in &frames[..3] {
         assert!(matches!(reader.take(&p.world(), &mut f.clone()), Ok(Event::Unproven { .. })));
     }
-    let (batch, proof) = p.checkpoint(&mut source, false);
+    let signed = p.sign(&mut source, false);
 
     // The source goes on while the checkpoint is being signed, but not for ever.
     let later = data(&mut source, b"later");
     assert_eq!((source.waiting(), source.room()), (1, Some(0)));
     assert_eq!(source.data(b"more", &mut [0; 99]), Err(Refusal::CheckpointDue));
-    let frame = checkpoint(&mut source, &batch, &proof);
+    let frame = p.send(&mut source, &signed);
     assert_eq!(source.room(), Some(4));
-    assert_eq!(source.checkpoint(&batch, &proof), Err(Refusal::OutOfOrder), "was sent before");
+    assert_eq!(source.checkpoint(&p.world(), &signed.0, &signed.1), Err(Refusal::OutOfOrder), "was sent before");
     assert_eq!(claim(&mut reader, &p.world(), &frame).err(), Some(Refusal::OtherHistory), "one message is missing");
     read(&mut reader, &p.world(), &frames[3]).unwrap();
     read(&mut reader, &p.world(), &later).unwrap();
     let mut early = data(&mut source, b"early");
-    assert_eq!(read(&mut reader, &p.world(), &early), Err(Refusal::CheckpointDue));
     let c = claim(&mut reader, &p.world(), &frame).unwrap();
     assert_eq!(reader.proven(), 0);
     reader.settle(&p.world(), &[c]).unwrap();
     assert_eq!(reader.proven(), 4);
     assert!(reader.take(&p.world(), &mut early).is_ok());
+    assert_eq!(claim(&mut reader, &p.world(), &frame).err(), Some(Refusal::Repeated));
 
-    let (batch, proof) = p.checkpoint(&mut source, true);
-    let c = claim(&mut reader, &p.world(), &checkpoint(&mut source, &batch, &proof)).unwrap();
-    assert!(c.last());
+    let c = claim(&mut reader, &p.world(), &p.checkpoint(&mut source, true)).unwrap();
+    assert!(c.last() && !reader.ended(), "the signature is not checked yet");
     reader.settle(&p.world(), &[c]).unwrap();
     assert!(reader.ended() && reader.proven() == 6);
+    assert_eq!(read(&mut reader, &p.world(), &later), Err(Refusal::Ended));
 }
 
 /// Somebody changes a message on its way to a reader without a key. The next checkpoint shows it.
@@ -172,11 +178,8 @@ fn a_changed_message_is_never_proven() {
     let mut frame = data(&mut source, b"pay 1");
     *frame.last_mut().unwrap() = b'9';
     assert_eq!(read(&mut reader, &p.world(), &frame).unwrap().1, b"pay 9");
-    let (batch, proof) = p.checkpoint(&mut source, false);
-    assert_eq!(
-        claim(&mut reader, &p.world(), &checkpoint(&mut source, &batch, &proof)).err(),
-        Some(Refusal::OtherHistory)
-    );
+    let frame = p.checkpoint(&mut source, false);
+    assert_eq!(claim(&mut reader, &p.world(), &frame).err(), Some(Refusal::OtherHistory));
     assert_eq!(reader.proven(), 0);
 }
 
@@ -201,8 +204,7 @@ fn one_signature_covers_the_backlog() {
         for i in 0..20u8 {
             read(&mut reader, &p.world(), &data(&mut source, &[round, i])).unwrap();
         }
-        let (batch, proof) = p.checkpoint(&mut source, false);
-        claims.push(claim(&mut reader, &p.world(), &checkpoint(&mut source, &batch, &proof)).unwrap());
+        claims.push(claim(&mut reader, &p.world(), &p.checkpoint(&mut source, false)).unwrap());
     }
     checks.store(0, Relaxed);
     reader.settle(&p.world(), &claims).unwrap();
@@ -223,8 +225,7 @@ fn a_bad_signature_is_forgotten() {
     let mut checkpoints = Vec::new();
     for i in 0..3u8 {
         read(&mut reader, &p.world(), &data(&mut source, &[i])).unwrap();
-        let (batch, proof) = p.checkpoint(&mut source, false);
-        let good = checkpoint(&mut source, &batch, &proof);
+        let good = p.checkpoint(&mut source, false);
         let mut bad = good.clone();
         *bad.last_mut().unwrap() ^= 1;
         checkpoints.push((good, bad));
@@ -261,10 +262,8 @@ fn signatures_in_another_thread() {
         for i in 0..2000u32 {
             read(&mut reader, &p.world(), &data(&mut source, &i.to_be_bytes())).unwrap();
             if i % 40 == 39 {
-                let (batch, proof) = p.checkpoint(&mut source, false);
-                to_check
-                    .send(claim(&mut reader, &p.world(), &checkpoint(&mut source, &batch, &proof)).unwrap())
-                    .unwrap();
+                let c = claim(&mut reader, &p.world(), &p.checkpoint(&mut source, false)).unwrap();
+                to_check.send(c).unwrap();
             }
             checked.try_iter().for_each(|x| reader.learn(&x).unwrap());
         }
@@ -283,10 +282,10 @@ fn any_order_with_a_key() {
         assert_eq!(read(&mut reader, &p.world(), &frames[i]), Ok((i as u64, (i as u32).to_be_bytes().to_vec())));
         assert_eq!(read(&mut reader, &p.world(), &frames[i]), Err(Refusal::Repeated));
     }
-    assert_eq!(read(&mut reader, &p.world(), &frames[6]), Err(Refusal::Repeated), "too old to tell");
+    assert_eq!(read(&mut reader, &p.world(), &frames[6]), Err(Refusal::TooLate));
     read(&mut reader, &p.world(), &frames[4999]).unwrap();
     read(&mut reader, &p.world(), &frames[4999 - 1023]).unwrap();
-    assert_eq!(read(&mut reader, &p.world(), &frames[4999 - 1024]), Err(Refusal::Repeated));
+    assert_eq!(read(&mut reader, &p.world(), &frames[4999 - 1024]), Err(Refusal::TooLate));
     let mut end = vec![0; source.overhead()];
     source.end(&mut end).unwrap();
     assert!(matches!(reader.take(&p.world(), &mut end), Ok(Event::End)));
@@ -301,8 +300,10 @@ fn any_order_for_everybody() {
     for m in &messages {
         source.add(m).unwrap();
     }
-    assert_eq!(source.data(b"x", &mut [0; 99]), Err(Refusal::WrongForm));
-    let (batch, proof) = p.checkpoint(&mut source, false);
+    assert_eq!(source.data(b"x", &mut [0; 99]), Err(Refusal::NotThisKind));
+    let signed = p.sign(&mut source, false);
+    let frame = p.send(&mut source, &signed);
+    let (batch, proof) = signed;
     let mut out = [0; 999];
     let frames: Vec<Vec<u8>> = (0..13usize)
         .map(|i| {
@@ -312,7 +313,7 @@ fn any_order_for_everybody() {
         })
         .collect();
     assert_eq!(read(&mut reader, &p.world(), &frames[4]), Err(Refusal::NoCheckpoint));
-    let c = claim(&mut reader, &p.world(), &checkpoint(&mut source, &batch, &proof)).unwrap();
+    let c = claim(&mut reader, &p.world(), &frame).unwrap();
     assert_eq!(read(&mut reader, &p.world(), &frames[4]), Err(Refusal::NoCheckpoint), "not checked yet");
     reader.settle(&p.world(), std::slice::from_ref(&c)).unwrap();
     for i in [12usize, 0, 4, 11] {
@@ -331,11 +332,10 @@ fn any_order_for_everybody() {
     // only the eight newest checkpoints are kept
     for i in 0..8u8 {
         source.add(&[i]).unwrap();
-        let (batch, proof) = p.checkpoint(&mut source, false);
-        let c = claim(&mut reader, &p.world(), &checkpoint(&mut source, &batch, &proof)).unwrap();
+        let c = claim(&mut reader, &p.world(), &p.checkpoint(&mut source, false)).unwrap();
         reader.settle(&p.world(), &[c]).unwrap();
     }
-    assert_eq!(read(&mut reader, &p.world(), &frames[6]), Err(Refusal::NoCheckpoint));
+    assert_eq!(read(&mut reader, &p.world(), &frames[6]), Err(Refusal::TooLate));
 }
 
 #[test]
@@ -344,35 +344,30 @@ fn a_stream_ends_when_its_author_says_so() {
         let mut p = place();
         let (mut source, mut reader) = p.sealed(HMAC_SHA_256_128, &terms(Order::Every, 9));
         read(&mut reader, &p.world(), &data(&mut source, b"1")).unwrap();
-        let (batch, proof) = p.checkpoint(&mut source, false);
+        let (batch, proof) = p.sign(&mut source, false);
         let evidence = batch.evidence(0, &proof).unwrap();
         assert!(p.world().check_evidence(p.author.authority(), b"1", &evidence).is_ok());
 
-        let (author, stranger) = (p.author.authority().to_vec(), key(ED25519));
-        let content = source.statement().content.to_vec();
+        let author = p.author.authority().to_vec();
         let request = if everything {
-            (Kind::RevokeAll, p.domain.revoke_all_content(&author, 0))
+            Revocation::all(&p.world(), &p.author).unwrap()
         } else {
-            (Kind::Revoke, source.stream().to_vec())
+            // whoever has no longer the first frame can use the statement
+            let content = source.statement().content.to_vec();
+            let r = Revocation { author: author.clone(), kind: Kind::Open, content, evidence: Vec::new() };
+            let (kind, request) = r.request(&p.domain);
+            Revocation { evidence: p.author.prove(&p.domain.statement(kind, &request)).unwrap(), ..r }
         };
-        for (signer, fine) in [(&stranger, false), (&p.author, true)] {
-            let evidence = signer.prove(&p.domain.statement(request.0, &request.1)).unwrap();
-            let change = if everything {
-                p.world().revoke_all(&author, &evidence)
-            } else {
-                p.world().revoke(&author, Kind::Open, &content, &evidence)
-            };
-            assert_eq!(change.is_ok(), fine);
-            if let Ok(c) = change {
-                p.registry.apply(&p.domain, &c);
-            }
-        }
+        let (kind, content) = request.request(&p.domain);
+        let by_a_stranger = key(ED25519).prove(&p.domain.statement(kind, &content)).unwrap();
+        assert!(p.world().revoke(&Revocation { evidence: by_a_stranger, ..request.clone() }).is_err());
+        let change = p.world().revoke(&request).unwrap();
+        assert!(p.registry.apply(&p.domain, &change) && !p.registry.apply(&p.domain, &change), "new only once");
+
         let why = if everything { Refusal::OldEpoch } else { Refusal::Revoked };
         assert_eq!(read(&mut reader, &p.world(), &data(&mut source, b"2")), Err(why));
         assert_eq!(p.world().check_evidence(&author, b"1", &evidence).err(), Some(why));
-        let mut t = terms(Order::Every, 9);
-        t.epoch = u64::from(everything);
-        p.public(&t); // the author can open new ones
+        p.public(&terms(Order::Every, 9)); // the author can open new ones
     }
 }
 
@@ -381,7 +376,7 @@ fn a_stream_counts_only_in_its_time() {
     let mut p = place();
     let mut t = terms(Order::Every, 9);
     (t.since, t.until) = (5, 15);
-    let (mut source, open) = Source::open(&p.domain, &p.author, &t, None).unwrap();
+    let (mut source, open) = Source::open(&p.world(), &p.author, &t, None).unwrap();
     let mut reader = Reader::open(&p.world(), &p.expect(None), &open).unwrap();
     for (now, fine) in [(4, false), (5, true), (15, true), (16, false)] {
         p.now = now;
@@ -400,8 +395,8 @@ fn a_reader_takes_only_what_it_expects() {
     let p = place();
     let (invitation, other) = (p.invite(AES_256_GCM), p.invite(AES_256_GCM));
     let t = terms(Order::Every, 9);
-    let open = Source::open(&p.domain, &p.author, &t, Some(p.accept(&invitation))).unwrap().1;
     let w = p.world();
+    let open = Source::open(&w, &p.author, &t, Some(p.accept(&invitation))).unwrap().1;
     let why = |e: Expect<'_>, f: &[u8]| Reader::open(&w, &e, f).err();
     let good = p.expect(Some(&invitation));
     assert_eq!(why(good, &open), None);
@@ -421,17 +416,17 @@ fn a_reader_takes_only_what_it_expects() {
 
     // the source introduces itself, or somebody else did
     let t = Terms { introduce: true, ..t };
-    let shown = Source::open(&p.domain, &p.author, &t, None).unwrap().1;
+    let shown = Source::open(&w, &p.author, &t, None).unwrap().1;
     let by_id = Expect { author: Author::Id(&id), ..p.expect(None) };
     assert_eq!(why(by_id, &shown), None);
-    let hidden = Source::open(&p.domain, &p.author, &terms(Order::Every, 9), None).unwrap().1;
+    let hidden = Source::open(&w, &p.author, &terms(Order::Every, 9), None).unwrap().1;
     let mut registry = Registry::new();
     registry.apply(&p.domain, &Change::Known { authority: p.author.authority().to_vec() });
     assert!(Reader::open(&World { memory: &registry, ..w }, &by_id, &hidden).is_ok());
 
     // a reader that offered a key wants one
-    let bare = Invitation::new(&p.domain, &p.modules, Some(&p.me), 20, [1; 32], &[]).unwrap();
-    let open = Source::open(&p.domain, &p.author, &t, Some(p.accept(&bare))).unwrap().1;
+    let bare = Invitation::new(&w, Some(&p.me), 20, [1; 32], &[]).unwrap();
+    let open = Source::open(&w, &p.author, &t, Some(p.accept(&bare))).unwrap().1;
     assert_eq!(why(p.expect(Some(&bare)), &open), None);
 }
 
@@ -442,7 +437,8 @@ fn a_source_answers_only_what_makes_sense() {
     let nonce = hapteron_awslc::random();
     let ask = |me: Option<&dyn Signer>, until, seal| {
         let offers = [(Id::Number(seal), Id::Number(X_WING))];
-        let i = Invitation::new(&p.domain, &p.modules, me, until, nonce, &offers).unwrap();
+        let slow = World { now: 1, ..w }; // the clock of the reader
+        let i = Invitation::new(&slow, me, until, nonce, &offers).unwrap();
         Asked::read(&p.domain, i.frame()).unwrap().accept(&w).err()
     };
     assert_eq!(ask(None, 20, HMAC_SHA_256_128), None, "tags for whoever asks");
@@ -459,11 +455,11 @@ fn a_source_answers_only_what_makes_sense() {
     // what the terms do not allow
     let open = |t: &Terms<'_>, sealed: bool| {
         let answer = sealed.then(|| p.accept(&p.invite(AES_256_GCM)));
-        Source::open(&p.domain, &p.author, t, answer).err()
+        Source::open(&w, &p.author, t, answer).err()
     };
-    assert_eq!(open(&terms(Order::Every, 0), false), Some(Refusal::WrongForm), "nothing would ever be proven");
-    assert_eq!(open(&terms(Order::Any, 0), false), Some(Refusal::WrongForm));
-    assert_eq!(open(&terms(Order::Any, 9), true), Some(Refusal::WrongForm));
+    assert_eq!(open(&terms(Order::Every, 0), false), Some(Refusal::NotThisKind), "nothing would ever be proven");
+    assert_eq!(open(&terms(Order::Any, 0), false), Some(Refusal::NotThisKind));
+    assert_eq!(open(&terms(Order::Any, 9), true), Some(Refusal::NotThisKind));
 }
 
 /// A cheaper key signs the checkpoints. The author signs only the opening.
@@ -477,9 +473,11 @@ fn another_key_signs_the_checkpoints() {
     read(&mut reader, &p.world(), &f).unwrap();
     let batch = source.cut(true).unwrap();
     let proof = worker.prove(&batch.statement()).unwrap();
-    let frame = checkpoint(&mut source, &batch, &proof);
+    let wrong = p.author.prove(&batch.statement()).unwrap();
+    assert_eq!(source.checkpoint(&p.world(), &batch, &wrong), Err(Refusal::BadSignature), "it named somebody else");
+    let frame = source.checkpoint(&p.world(), &batch, &proof).unwrap();
     let mut by_author = frame[..frame.len() - proof.len()].to_vec();
-    by_author.extend(p.author.prove(&batch.statement()).unwrap());
+    by_author.extend(wrong);
     let n = by_author.len() as u32;
     by_author[..4].copy_from_slice(&n.to_be_bytes());
     let c = claim(&mut reader, &p.world(), &by_author).unwrap();
@@ -499,8 +497,7 @@ fn checkpoints_do_not_betray_encrypted_messages() {
     for (seal, betrays) in [(AES_256_GCM, false), (HMAC_SHA_256_128, true)] {
         let (mut source, _) = p.sealed(seal, &terms(Order::Every, 9));
         data(&mut source, b"yes");
-        let (batch, proof) = p.checkpoint(&mut source, false);
-        let frame = checkpoint(&mut source, &batch, &proof);
+        let frame = p.checkpoint(&mut source, false);
         let mut guess = [0; 32];
         let leaf = [&[0][..], &[0; 8], &[0], b"yes"];
         hapteron_awslc::Sha::S256.run(&leaf, &mut guess);
@@ -536,7 +533,7 @@ fn an_unsigned_batch_is_put_back() {
         let batch = source.cut(false).unwrap();
         assert_eq!((batch.first(), batch.count()), (0, 5));
         let proof = p.author.prove(&batch.statement()).unwrap();
-        let mut checkpoint = source.checkpoint(&batch, &proof).unwrap();
+        let mut checkpoint = source.checkpoint(&w, &batch, &proof).unwrap();
         if order == Order::Every {
             for f in &mut frames {
                 reader.take(&w, f).unwrap();

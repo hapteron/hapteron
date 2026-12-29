@@ -41,9 +41,16 @@ open Hapteron
 #print axioms recorded_was_given
 #print axioms revoked_forever
 #print axioms epoch_never_falls
+#print axioms revokeAll_ends
+#print axioms epoch_rises_slowly
 #print axioms refused_after_revoke
+#print axioms epoch_fits
+#print axioms refused_after_revokeAll
 #print axioms recorded_has_evidence
 #print axioms others_untouched
+-- who signed
+#print axioms signers_signed
+#print axioms somebody_signed
 -- modules that come with the rules
 #print axioms beginsWith_sound
 #print axioms only_kind
@@ -57,6 +64,16 @@ open Hapteron
 #print axioms salted_inj
 #print axioms Reader.tagged
 #print axioms Reader.signed
+#print axioms Reader.one_missing
+#print axioms Reader.step_head
 #print axioms Reader.ended_is_final
 #print axioms Window.at_most_once
+#print axioms Followed.at_most_once
+#print axioms Following.ends_with_grant
+#print axioms Opening.ends_with_epoch
 #print axioms tag_made_by_reader
+-- grants and revocations as frames
+#print axioms Grant.read_write
+#print axioms Grant.op_records
+#print axioms Revocation.read_write
+#print axioms Revocation.op_ends

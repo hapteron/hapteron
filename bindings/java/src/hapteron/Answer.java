@@ -6,7 +6,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
 
-/** The source checked an invitation and agreed on a key. This is for one stream. */
+/** The source checked an invitation and agreed on a key. An answer is for one stream. */
 public final class Answer extends Handle {
     private record Made(MemorySegment pointer, byte[] reader) {}
 

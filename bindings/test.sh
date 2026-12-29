@@ -50,6 +50,7 @@ say "examples"
 CARGO_TARGET_DIR="$target" python3 examples.py "$work"
 
 say "every language with every other"
-python3 interop.py "rust=$target/release/peer" "cpp=$work/cpp-peer" "python=python3 python/peer.py" "go=$work/go-peer" \
-    "java=$JAVA --enable-native-access=ALL-UNNAMED -XX:TieredStopAtLevel=1 -cp $work/classes hapteron.Peer" \
+python3 interop.py "rust='$target/release/peer'" "cpp='$work/cpp-peer'" "python=python3 python/peer.py" \
+    "go='$work/go-peer'" \
+    "java='$JAVA' --enable-native-access=ALL-UNNAMED -XX:TieredStopAtLevel=1 -cp '$work/classes' hapteron.Peer" \
     "typescript=node typescript/test/peer.ts"

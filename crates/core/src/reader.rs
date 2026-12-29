@@ -1,7 +1,7 @@
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use crate::{
-    Batch, Cut, Digest, Invitation, Kind, Opening, Order, Refusal, Statement, Tree, World,
+    Batch, Cut, Digest, Invitation, Kind, Opening, Order, Refusal, Signers, Statement, Tree, World,
     frame::{self, BEFORE, END, HEAD, Header, Opened, Type, WAY},
     source::{Keys, Salts, leaf},
     tree::climb,
@@ -74,12 +74,22 @@ struct Point {
     root: Digest,
     first: u64,
     count: usize,
+    last: bool,
 }
 
 /// The result of checking some checkpoints of a stream. Only [`check`] makes it, and [`Reader::learn`] takes it.
 pub struct Checked {
     valid: Vec<Point>,
     invalid: Vec<(Digest, Refusal)>,
+    results: Vec<Option<bool>>,
+}
+
+impl Checked {
+    /// Whether the signature of each checkpoint is right, in the order in which they were given to [`check`]. `None`: a
+    /// newer one proves the same messages, so nobody has looked at this signature. See [`Claim::check`].
+    pub fn results(&self) -> &[Option<bool>] {
+        &self.results
+    }
 }
 
 impl AsRef<Claim> for Claim {
@@ -95,18 +105,18 @@ impl AsRef<Claim> for Claim {
 ///
 /// This is the expensive part of reading. It does not need the reader, so another thread can do it.
 pub fn check(world: &World<'_>, claims: &[impl AsRef<Claim>]) -> Checked {
-    let mut result = Checked { valid: Vec::new(), invalid: Vec::new() };
-    for claim in claims.iter().rev().map(AsRef::as_ref) {
-        let (b, o) = (&claim.batch, claim.batch.opened.opening());
-        match world.verify(o.signer(&b.opened.author), &b.digest, &claim.proof) {
-            Ok(()) => {
-                let (stream, digest, root) = (b.opened.stream, b.digest, b.root);
-                result.valid.push(Point { stream, digest, root, first: b.first, count: b.count });
-                if o.order == Order::Every {
-                    break;
-                }
-            }
-            Err(e) => result.invalid.push((b.digest, e)),
+    let mut result = Checked { valid: Vec::new(), invalid: Vec::new(), results: alloc::vec![None; claims.len()] };
+    for (i, claim) in claims.iter().map(AsRef::as_ref).enumerate().rev() {
+        let (b, answer) = (&claim.batch, claim.check(world));
+        result.results[i] = Some(answer.is_ok());
+        if let Err(e) = answer {
+            result.invalid.push((b.digest, e));
+            continue;
+        }
+        let (stream, digest, root) = (b.opened.stream, b.digest, b.root);
+        result.valid.push(Point { stream, digest, root, first: b.first, count: b.count, last: b.last });
+        if b.opened.opening().order == Order::Every {
+            break;
         }
     }
     result
@@ -133,6 +143,13 @@ impl Claim {
         self.batch.last
     }
 
+    /// Whether its own signature is right. A stream can go on without knowing this, if a newer checkpoint proves the
+    /// same messages, but [`evidence`](Claim::evidence) convinces nobody if it is not.
+    pub fn check(&self, world: &World<'_>) -> Result<(), Refusal> {
+        let o = &self.batch.opened;
+        world.verify(o.opening().signer(&o.author), &self.batch.digest, &self.proof)
+    }
+
     /// Something that proves one of the messages to anybody. See [`World::check_evidence`].
     pub fn evidence(&self, position: u64) -> Result<Vec<u8>, Refusal> {
         self.batch.evidence(position, &self.proof)
@@ -146,7 +163,7 @@ impl Claim {
         }
         let position = b.number(8)?;
         if flags != WAY {
-            return Err(Refusal::WrongForm);
+            return Err(Refusal::NotThisKind);
         }
         let levels = b.number(1)? as usize;
         let way = b.take(levels * self.batch.opened.domain.width())?;
@@ -154,12 +171,17 @@ impl Claim {
     }
 }
 
-/// A checkpoint that fits, but is not confirmed.
+/// A checkpoint that fits to what was read, but is not confirmed. Or one that never arrived, worked out from the
+/// messages and the checkpoint after it.
 struct Noted {
     /// How many of the hashes it and those before it cover.
     end: usize,
     digest: Digest,
+    /// The checkpoint before it.
+    previous: Digest,
     last: bool,
+    /// How many claims about it are still to be checked. It is kept without any only for the sake of those after it.
+    open: usize,
 }
 
 /// Every message comes, in order.
@@ -197,14 +219,20 @@ struct Root {
     used: Vec<u64>,
 }
 
+/// How many checkpoints are kept when messages come in any order.
+const KEEP: usize = 8;
+
+/// Messages without a key come in any order.
+struct Roots {
+    kept: Vec<Root>,
+    ended: bool,
+}
+
 enum Kept {
     Every(Every),
     Recent(Recent),
-    Roots(VecDeque<Root>),
+    Roots(Roots),
 }
-
-/// How many checkpoints are kept when messages come in any order.
-const KEEP: usize = 8;
 
 /// The receiving side of a stream. It belongs to one thread.
 ///
@@ -212,13 +240,13 @@ const KEEP: usize = 8;
 /// once the stream is running.
 pub struct Reader {
     opened: Arc<Opened>,
-    since: u64,
+    signers: Signers,
     until: u64,
     window: usize,
     keys: Option<Keys>,
     kept: Kept,
-    /// The version of the memory in which the stream was not revoked.
-    seen: Option<u64>,
+    /// The version of the memory and the second in which the opening counted.
+    seen: Option<(u64, u64)>,
 }
 
 impl Reader {
@@ -253,7 +281,7 @@ impl Reader {
             return Err(Refusal::WindowTooLarge);
         }
         let proof = b.rest();
-        world.verify(&author, &stream, proof)?;
+        let signers = world.signers(&author, &stream, proof)?;
         let keys = match expect.invitation {
             Some(i) => i.finish(opening.sealing)?,
             None if opening.sealing.is_empty() => None,
@@ -270,15 +298,15 @@ impl Reader {
                 ended: false,
             }),
             (Order::Any, Some(_)) => Kept::Recent(Recent::new()),
-            (Order::Any, None) => Kept::Roots(VecDeque::with_capacity(KEEP)),
+            (Order::Any, None) => Kept::Roots(Roots { kept: Vec::with_capacity(KEEP), ended: false }),
         };
-        let (since, until, window) = (opening.since, opening.until, opening.window as usize);
+        let (until, window) = (opening.until.min(signers.until), opening.window as usize);
         let opened =
             Opened { domain: world.domain.clone(), author, fields: fields.to_vec(), proof: proof.to_vec(), stream };
         Ok(Reader {
             keys: keys.map(|k| Keys::new(k, &stream)),
             opened: Arc::new(opened),
-            since,
+            signers,
             until,
             window,
             kept,
@@ -301,6 +329,17 @@ impl Reader {
         &self.opened.author
     }
 
+    /// The authorities of the keys that signed the opening. If a grant was used, these are the keys of the grantee.
+    pub fn signers(&self) -> &[Vec<u8>] {
+        &self.signers.keys
+    }
+
+    /// The last second in which the stream counts. If a grant was used to open it, this is not after the end of the
+    /// grant. A revocation can end the stream earlier.
+    pub fn until(&self) -> u64 {
+        self.until
+    }
+
     /// Whether messages are encrypted.
     pub fn conceals(&self) -> bool {
         self.keys.as_ref().is_some_and(|k| k.conceals)
@@ -311,12 +350,13 @@ impl Reader {
         if let Kept::Every(s) = &self.kept { s.proven } else { 0 }
     }
 
-    /// Whether the source said that nothing follows.
+    /// Whether the source said that nothing follows. A checkpoint says so only once it is confirmed. If messages come
+    /// in any order, some may still be on their way.
     pub fn ended(&self) -> bool {
         match &self.kept {
-            Kept::Every(s) => s.over(),
+            Kept::Every(s) => s.ended,
             Kept::Recent(r) => r.end.is_some(),
-            Kept::Roots(_) => false,
+            Kept::Roots(r) => r.ended,
         }
     }
 
@@ -337,17 +377,20 @@ impl Reader {
                 let claim = self.checkpoint(head.flags, &frame[HEAD + 8..])?;
                 Ok(Event::Checkpoint(Box::new(claim)))
             }
-            _ => Err(Refusal::WrongForm),
+            _ => Err(Refusal::Malformed),
         }
     }
 
+    /// Whether the opening would still be accepted. It can only change with the time or with the memory.
     fn in_force(&mut self, world: &World<'_>) -> Result<(), Refusal> {
-        let version = world.memory.version();
-        if version.is_none() || version != self.seen {
-            world.in_force(&self.opened.opening(), &self.opened.stream)?;
-            self.seen = version;
+        let now = world.memory.version().map(|version| (version, world.now));
+        if now.is_none() || now != self.seen {
+            let o = &self.opened;
+            world.in_force(&o.opening(), &o.stream)?;
+            world.still(&o.author, &o.stream, &o.proof, &self.signers)?;
+            self.seen = now;
         }
-        if world.now < self.since || self.until < world.now { Err(Refusal::NotNow) } else { Ok(()) }
+        Ok(())
     }
 
     fn data<'f>(&mut self, flags: u8, frame: &'f mut [u8]) -> Result<Event<'f>, Refusal> {
@@ -358,13 +401,14 @@ impl Reader {
         let domain = &self.opened.domain;
         match &mut self.kept {
             Kept::Every(s) => {
-                if s.over() {
+                if s.ended {
                     return Err(Refusal::Ended);
                 }
                 if position != s.next {
                     return Err(if position < s.next { Refusal::Repeated } else { Refusal::OutOfOrder });
                 }
-                if self.window > 0 && flags == 0 && s.leaves.len() - s.covered() >= self.window {
+                // Twice the window, because the source goes on after a checkpoint that got lost on its way.
+                if self.window > 0 && flags == 0 && s.leaves.len() - s.covered() >= 2 * self.window {
                     return Err(Refusal::CheckpointDue);
                 }
                 let Some(keys) = &mut self.keys else {
@@ -391,9 +435,7 @@ impl Reader {
                 if r.end.is_some_and(|end| end <= position) {
                     return Err(Refusal::Ended);
                 }
-                if !r.fresh(position) {
-                    return Err(Refusal::Repeated);
-                }
+                r.fresh(position)?;
                 let content = self.keys.as_mut().ok_or(Refusal::NoKey)?.open(flags, position, frame)?;
                 r.accept(position);
                 if flags == END {
@@ -409,8 +451,9 @@ impl Reader {
                 let mut b = Cut::new(&frame[BEFORE..]);
                 let levels = b.number(1)? as usize;
                 let (hashes, content) = (b.take(levels * domain.width())?, b.rest());
-                let root = roots.iter_mut().find(|c| position >= c.first && below(position, c.first, c.count));
-                let root = root.ok_or(Refusal::NoCheckpoint)?;
+                let none = if roots.too_late(position) { Refusal::TooLate } else { Refusal::NoCheckpoint };
+                let root = roots.kept.iter_mut().find(|c| position >= c.first && below(position, c.first, c.count));
+                let root = root.ok_or(none)?;
                 let i = (position - root.first) as usize;
                 if root.used[i / 64] >> (i % 64) & 1 == 1 {
                     return Err(Refusal::Repeated);
@@ -429,39 +472,50 @@ impl Reader {
         let (domain, mut b) = (&self.opened.domain, Cut::new(b));
         let (first, count) = (b.number(8)?, b.number(4)? as usize);
         let (previous, root) = (Digest::new(b.take(domain.width())?)?, Digest::new(b.take(domain.width())?)?);
+        if self.window == 0 {
+            return Err(Refusal::NotThisKind);
+        }
         if flags > END || count > self.window {
-            return Err(if self.window == 0 { Refusal::WrongForm } else { Refusal::Malformed });
+            return Err(Refusal::Malformed);
         }
         let last = flags == END;
         let (tree, salts) = match &mut self.kept {
             Kept::Every(s) => {
-                if s.over() {
+                if s.ended {
                     return Err(Refusal::Ended);
                 }
-                let from = s.covered();
-                let waiting = &s.leaves[from..];
-                let fits = first == s.proven + from as u64 && previous == *s.newest();
-                if !fits || count > waiting.len() || (last && count != waiting.len()) {
+                if count > 0 && !below(s.proven, first, count) {
+                    return Err(Refusal::Repeated);
+                }
+                let from = first.checked_sub(s.proven).and_then(|from| usize::try_from(from).ok());
+                let waiting = from.and_then(|from| s.leaves.get(from..)).ok_or(Refusal::OtherHistory)?;
+                if count > waiting.len() || (last && count != waiting.len()) {
                     return Err(Refusal::OtherHistory);
                 }
+                let from = s.leaves.len() - waiting.len();
+                let follows = s.ends().any(|end| end == (from, &previous));
+                let missing = if follows { None } else { Some(s.missing(&self.opened, from, &previous)?) };
                 let tree = Tree::of_leaves(domain.hash(), waiting[..count].to_vec());
                 if tree.root() != root {
                     return Err(Refusal::OtherHistory);
                 }
+                s.noted.extend(missing);
                 let salts = if s.salts.is_empty() { Vec::new() } else { s.salts[from..from + count].to_vec() };
                 (Some(tree), salts)
             }
-            Kept::Recent(_) => return Err(Refusal::WrongForm),
+            Kept::Recent(_) => return Err(Refusal::NotThisKind),
             Kept::Roots(roots) => {
-                if roots.iter().any(|c| c.overlaps(first, count)) {
-                    return Err(Refusal::OtherHistory);
-                }
+                roots.fits(first, count, &root)?;
                 (None, Vec::new())
             }
         };
         let batch = Batch::new(self.opened.clone(), first, count, last, previous, root, tree, salts);
         if let Kept::Every(s) = &mut self.kept {
-            s.noted.push(Noted { end: s.covered() + count, digest: batch.digest, last });
+            let end = (first - s.proven) as usize + count;
+            match s.noted.iter_mut().find(|n| n.digest == batch.digest) {
+                Some(n) => n.open += 1,
+                None => s.noted.push(Noted { end, digest: batch.digest, previous, last, open: 1 }),
+            }
         }
         Ok(Claim { batch, proof: b.rest().to_vec() })
     }
@@ -471,8 +525,11 @@ impl Reader {
         self.learn(&check(world, claims))
     }
 
-    /// Learn from checkpoints that were checked. Those that were not valid are forgotten, as if they had not arrived,
-    /// and so is everything that was built on them. The result is the reason for the newest of them.
+    /// Learn from checkpoints that were checked. Those that were not valid are forgotten, as if they had not arrived.
+    /// The result is the reason for the newest of them. The others count all the same.
+    ///
+    /// A checkpoint that got lost or was changed on its way does no harm: the next one proves its messages as well.
+    /// Only if two in a row are missing, the stream cannot go on.
     pub fn learn(&mut self, checked: &Checked) -> Result<(), Refusal> {
         for (digest, _) in &checked.invalid {
             self.forget(digest);
@@ -491,32 +548,38 @@ impl Reader {
                     let known = p.count == 0 || !below(s.proven, p.first, p.count);
                     return if known { Ok(()) } else { Err(Refusal::NoCheckpoint) };
                 };
-                let Noted { end, digest, last } = s.noted[i];
-                s.noted.drain(..=i);
-                s.noted.iter_mut().for_each(|n| n.end -= end);
+                let Noted { end, digest, last, .. } = s.noted.remove(i);
+                // What does not follow this one is either before it or was forged.
+                let mut line = alloc::vec![digest];
+                s.noted.retain_mut(|n| {
+                    let follows = line.contains(&n.previous);
+                    if follows {
+                        line.push(n.digest);
+                        n.end -= end;
+                    }
+                    follows
+                });
                 s.leaves.drain(..end);
                 s.salts.drain(..end.min(s.salts.len()));
                 s.proven += end as u64;
                 s.head = digest;
                 s.ended |= last;
+                Ok(())
             }
-            Kept::Recent(_) => return Err(Refusal::WrongForm),
-            Kept::Roots(roots) => {
-                if roots.iter().any(|c| c.overlaps(p.first, p.count)) {
-                    return Err(Refusal::OtherHistory);
-                }
-                roots.truncate(KEEP - 1);
-                let used = alloc::vec![0; p.count.div_ceil(64)];
-                roots.push_front(Root { first: p.first, count: p.count, root: p.root, used });
-            }
+            Kept::Recent(_) => Err(Refusal::NotThisKind),
+            Kept::Roots(roots) => roots.add(p),
         }
-        Ok(())
     }
 
     fn forget(&mut self, digest: &Digest) {
         if let Kept::Every(s) = &mut self.kept {
-            let n = s.noted.iter().position(|n| n.digest == *digest).unwrap_or(s.noted.len());
-            s.noted.truncate(n);
+            s.noted.iter_mut().filter(|n| n.digest == *digest).for_each(|n| n.open = n.open.saturating_sub(1));
+            for i in (0..s.noted.len()).rev() {
+                let n = &s.noted[i];
+                if n.open == 0 && !s.noted[i + 1..].iter().any(|later| later.previous == n.digest) {
+                    s.noted.remove(i);
+                }
+            }
         }
     }
 }
@@ -533,17 +596,29 @@ impl Keys {
 }
 
 impl Every {
-    /// How many of the hashes some checkpoint covers.
+    /// How many of the hashes are covered by checkpoints that may still be confirmed.
     fn covered(&self) -> usize {
-        self.noted.last().map_or(0, |n| n.end)
+        self.noted.iter().map(|n| n.end).max().unwrap_or(0)
     }
 
-    fn newest(&self) -> &Digest {
-        self.noted.last().map_or(&self.head, |n| &n.digest)
+    /// Where the next checkpoint may begin, and the digest that it has to name.
+    fn ends(&self) -> impl Iterator<Item = (usize, &Digest)> {
+        let noted = self.noted.iter().filter(|n| !n.last).map(|n| (n.end, &n.digest));
+        core::iter::once((0, &self.head)).chain(noted)
     }
 
-    fn over(&self) -> bool {
-        self.ended || self.noted.last().is_some_and(|n| n.last)
+    /// The checkpoint with this digest, if it covered the messages between one that is known and this hash. Nothing
+    /// else can have this digest, so it is as good as if it had arrived.
+    fn missing(&self, opened: &Opened, until: usize, digest: &Digest) -> Result<Noted, Refusal> {
+        let domain = &opened.domain;
+        let is_it = |(end, before): &(usize, &Digest)| {
+            let Some(leaves) = self.leaves.get(*end..until) else { return false };
+            let (first, count) = ((self.proven + *end as u64).to_be_bytes(), (leaves.len() as u32).to_be_bytes());
+            let root = Tree::of_leaves(domain.hash(), leaves.to_vec()).root();
+            domain.digest(Kind::Checkpoint, [&opened.stream, &first, &count, &[0], before, &root]) == *digest
+        };
+        let (_, before) = self.ends().find(is_it).ok_or(Refusal::OtherHistory)?;
+        Ok(Noted { end: until, digest: *digest, previous: *before, last: false, open: 0 })
     }
 }
 
@@ -556,12 +631,14 @@ impl Recent {
         ((p % BEHIND / 64) as usize, 1 << (p % 64))
     }
 
-    fn fresh(&self, p: u64) -> bool {
+    fn fresh(&self, p: u64) -> Result<(), Refusal> {
         let (word, bit) = Self::bit(p);
         match self.next.checked_sub(p) {
-            None | Some(0) => p < u64::MAX,
-            Some(1..=BEHIND) => self.bits[word] & bit == 0,
-            Some(_) => false,
+            None | Some(0) if p == u64::MAX => Err(Refusal::Malformed), // there is no number after it
+            None | Some(0) => Ok(()),
+            Some(1..=BEHIND) if self.bits[word] & bit == 0 => Ok(()),
+            Some(1..=BEHIND) => Err(Refusal::Repeated),
+            Some(_) => Err(Refusal::TooLate),
         }
     }
 
@@ -590,5 +667,50 @@ fn below(p: u64, first: u64, count: usize) -> bool {
 impl Root {
     fn overlaps(&self, first: u64, count: usize) -> bool {
         below(self.first, first, count) && below(first, self.first, self.count)
+    }
+}
+
+impl Roots {
+    /// Once enough checkpoints are kept, those that were given up are below all of them. Which of their messages were
+    /// read is forgotten, so nothing that begins there counts any more.
+    fn too_late(&self, position: u64) -> bool {
+        self.kept.len() == KEEP && self.kept.iter().all(|c| position < c.first)
+    }
+
+    /// Whether a checkpoint could be added. No position is ever covered twice, or a message could be read twice.
+    fn fits(&self, first: u64, count: usize, root: &Digest) -> Result<(), Refusal> {
+        if count == 0 {
+            return Ok(());
+        }
+        if self.kept.iter().any(|c| (c.first, c.count, &c.root) == (first, count, root)) {
+            return Err(Refusal::Repeated);
+        }
+        if self.too_late(first) {
+            return Err(Refusal::TooLate);
+        }
+        if self.kept.iter().any(|c| c.overlaps(first, count)) { Err(Refusal::OtherHistory) } else { Ok(()) }
+    }
+
+    fn add(&mut self, p: &Point) -> Result<(), Refusal> {
+        match self.fits(p.first, p.count, &p.root) {
+            Ok(()) => {}
+            Err(Refusal::Repeated) => return Ok(()), // both copies came before one of them was checked
+            Err(e) => return Err(e),
+        }
+        self.ended |= p.last;
+        if p.count == 0 {
+            return Ok(());
+        }
+        if self.kept.len() == KEEP {
+            let lowest = (0..KEEP).min_by_key(|i| self.kept[*i].first).unwrap_or(0);
+            self.kept.swap_remove(lowest);
+        }
+        self.kept.push(Root {
+            first: p.first,
+            count: p.count,
+            root: p.root,
+            used: alloc::vec![0; p.count.div_ceil(64)],
+        });
+        Ok(())
     }
 }

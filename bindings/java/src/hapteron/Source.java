@@ -8,15 +8,18 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
 /** The sending side of a stream. Send {@link #frame} first. One thread at a time. */
 public final class Source extends Handle {
-    private record Made(MemorySegment pointer, byte[] content, byte[] frame) {}
+    private record Made(MemorySegment pointer, byte[] frame) {}
 
     private final Place place;
-    private final byte[] content, frame;
+    private final byte[] frame, stream;
+    private final Instant until;
+    private final boolean encrypted;
     private final int overhead;
     /** Room for the arguments of {@link #data(MemorySegment, MemorySegment)}, so that it need not allocate. */
     private final MemorySegment view = Arena.ofAuto().allocate(Native.BYTES), length = Arena.ofAuto().allocate(JAVA_LONG);
@@ -29,9 +32,13 @@ public final class Source extends Handle {
     private Source(Place place, Made made) {
         super(Native.SOURCE_FREE, made.pointer);
         this.place = place;
-        content = made.content;
         frame = made.frame;
-        try {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment name = a.allocate(Native.BYTES), end = a.allocate(JAVA_LONG), sealed = a.allocate(JAVA_BYTE);
+            Native.check((int) Native.SOURCE_ABOUT.invokeExact(pointer(), name, end, sealed));
+            stream = Native.take(name);
+            until = Native.instant(end, 0);
+            encrypted = sealed.get(JAVA_BYTE, 0) == 1;
             overhead = Math.toIntExact((long) Native.SOURCE_OVERHEAD.invokeExact(pointer()));
         } catch (Throwable t) {
             throw Native.unexpected(t);
@@ -39,17 +46,19 @@ public final class Source extends Handle {
     }
 
     private static Made make(Place place, Signer author, Terms t) {
+        int window = Native.whole(t.window());
+        long since = Native.seconds(t.since()), until = Native.seconds(t.until());
         MemorySegment answer = t.answer() == null ? MemorySegment.NULL : t.answer().give();
         try (Arena a = Arena.ofConfined()) {
             MemorySegment terms = a.allocate(72, 8), h = a.allocate(ADDRESS), out = a.allocate(Native.BYTES);
             terms.set(JAVA_BYTE, 0, (byte) (t.anyOrder() ? 1 : 0));
             terms.set(JAVA_BYTE, 1, (byte) (t.introduce() ? 1 : 0));
-            terms.set(JAVA_INT, 4, t.window());
+            terms.set(JAVA_INT, 4, window);
             Native.view(a, terms, 8, t.audience());
             Native.view(a, terms, 24, t.label());
             Native.view(a, terms, 40, t.signer());
-            terms.set(JAVA_LONG, 56, Native.seconds(t.since()));
-            terms.set(JAVA_LONG, 64, Native.seconds(t.until()));
+            terms.set(JAVA_LONG, 56, since);
+            terms.set(JAVA_LONG, 64, until);
             Native.check((int) Native.DRAFT_NEW.invokeExact(
                 place.pointer(), Native.view(a, author.authority()), terms, answer, h, out));
             MemorySegment draft = h.get(ADDRESS, 0);
@@ -61,7 +70,7 @@ public final class Source extends Handle {
                 throw e;
             }
             Native.check((int) Native.SOURCE_NEW.invokeExact(draft, Native.view(a, proof), h, out));
-            return new Made(h.get(ADDRESS, 0), content, Native.take(out));
+            return new Made(h.get(ADDRESS, 0), Native.take(out));
         } catch (Throwable e) {
             throw Native.unexpected(e);
         } finally {
@@ -74,14 +83,19 @@ public final class Source extends Handle {
         return frame;
     }
 
-    /** What {@link Signer#revocation} needs to end the stream, together with {@link Kind#OPEN}. */
-    public byte[] content() {
-        return content;
-    }
-
     /** What the stream is known by. */
     public byte[] stream() {
-        return place.digest(Kind.OPEN, content);
+        return stream;
+    }
+
+    /** The last second in which the stream counts, which is not after the end of a grant that was used to open it. */
+    public Instant until() {
+        return until;
+    }
+
+    /** Whether messages are encrypted. */
+    public boolean encrypted() {
+        return encrypted;
     }
 
     /** The bytes that a frame needs besides the message. */
@@ -112,7 +126,7 @@ public final class Source extends Handle {
 
     /**
      * The same without any allocation: write the frame for `message` to `frame`, and say how long it is. Both segments have
-     * to be outside of the heap.
+     * to be outside of the heap, and they may overlap.
      */
     public long data(MemorySegment message, MemorySegment frame) {
         view.set(ADDRESS, 0, message);
@@ -134,7 +148,8 @@ public final class Source extends Handle {
 
     /**
      * One signature for everything since the last time. The first frame is the checkpoint, the others are the messages that
-     * were added. `last`: nothing follows. If this fails, it can be tried again.
+     * were added. These may be lost or change places, but each of them needs the checkpoint: it is best sent several times.
+     * `last`: nothing follows. If this fails, the messages wait again.
      */
     public List<byte[]> checkpoint(Signer signer, boolean last) {
         byte[] content = cut(last);
@@ -154,7 +169,10 @@ public final class Source extends Handle {
         return Native.call((a, out) -> (int) Native.SOURCE_CUT.invokeExact(pointer(), (byte) (last ? 1 : 0), out), this);
     }
 
-    /** The second half of {@link #checkpoint}: the frames to send. */
+    /**
+     * The second half of {@link #checkpoint}: the frames to send. This refuses a proof that no reader would accept. Then call it
+     * again with the right one, or {@link #putBack}.
+     */
     public List<byte[]> confirm(byte[] proof) {
         List<byte[]> frames = new ArrayList<>();
         byte[] next = Native.call(

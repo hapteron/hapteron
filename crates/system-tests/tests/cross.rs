@@ -1,6 +1,9 @@
 //! The two packages of algorithms understand each other.
 
+use std::thread;
+
 use hapteron::{numbers::*, *};
+use hapteron_rustcrypto::Signature::SlhDsaSha2_128s;
 use hapteron_system_tests::{domain, terms};
 
 type Make = fn(i32, &[u8]) -> Option<Native>;
@@ -81,6 +84,35 @@ fn slh_dsa_works() {
     assert_eq!(w.verify(signer.authority(), &s.digest, &proof), Err(Refusal::BadSignature));
 }
 
+/// With musl, the C library of Alpine, a thread has a stack of 128 KB, and Go calls the C interface from such threads. So this
+/// has to be enough for everything that the C interface uses, and for wrong keys in both packages.
+#[test]
+fn threads_with_a_small_stack() {
+    if cfg!(debug_assertions) {
+        return; // without optimization, everything needs more
+    }
+    let work = || {
+        for (_, make) in both() {
+            assert!([&SIGNATURES[..], &[SLH_DSA_SHA2_128S]].concat().iter().all(|id| make(*id, b"wrong").is_none()));
+        }
+        let modules = hapteron_awslc::modules().with_key(Id::Number(SLH_DSA_SHA2_128S), SlhDsaSha2_128s);
+        let d = domain(&modules);
+        let w = World { modules: &modules, domain: &d, now: 0, memory: &Nothing };
+        let s = d.statement(Kind::Message, b"yes");
+        let slow = hapteron_rustcrypto::new_key(SLH_DSA_SHA2_128S);
+        for signer in SIGNATURES.map(hapteron_awslc::new_key).into_iter().chain([slow]).map(Option::unwrap) {
+            assert_eq!(w.verify(signer.authority(), &s.digest, &signer.prove(&s).unwrap()), Ok(()));
+        }
+        for id in AGREEMENTS {
+            let agreement = modules.agreement(Id::Number(id)).unwrap();
+            let (private, share) = agreement.invite().unwrap();
+            let (secret, reply) = agreement.accept(&share).unwrap();
+            assert_eq!(*agreement.finish(&private, &reply).unwrap(), *secret);
+        }
+    };
+    thread::Builder::new().stack_size(128 << 10).spawn(work).unwrap().join().unwrap();
+}
+
 /// A source with one package and a reader with the other, for every seal and every agreement.
 #[test]
 fn streams_between_the_packages() {
@@ -94,9 +126,9 @@ fn streams_between_the_packages() {
                 let there = World { modules: reads, domain: &to, now: 5, memory: &Nothing };
                 let offers = [(Id::Number(seal), Id::Number(agreement))];
                 let nonce = hapteron_awslc::random();
-                let invitation = Invitation::new(&to, reads, Some(&me), 9, nonce, &offers).unwrap();
+                let invitation = Invitation::new(&there, Some(&me), 9, nonce, &offers).unwrap();
                 let answer = Asked::read(&from, invitation.frame()).unwrap().accept(&here).unwrap();
-                let (mut source, open) = Source::open(&from, &me, &terms(Order::Every, 100), Some(answer)).unwrap();
+                let (mut source, open) = Source::open(&here, &me, &terms(Order::Every, 100), Some(answer)).unwrap();
                 let expect = Expect {
                     author: Author::Known(me.authority()),
                     me: Some(me.authority()),
@@ -120,7 +152,7 @@ fn streams_between_the_packages() {
                 }
                 let batch = source.cut(true).unwrap();
                 let proof = me.prove(&batch.statement()).unwrap();
-                let mut frame = source.checkpoint(&batch, &proof).unwrap();
+                let mut frame = source.checkpoint(&here, &batch, &proof).unwrap();
                 let Ok(Event::Checkpoint(claim)) = reader.take(&there, &mut frame) else { panic!() };
                 reader.settle(&there, std::slice::from_ref(&claim)).unwrap();
                 assert!(reader.ended() && reader.proven() == 20);

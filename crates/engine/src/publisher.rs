@@ -4,9 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hapteron::{Answer, Batch, Domain, Draft, Order, Refusal, Source, Terms};
+use hapteron::{Answer, Batch, Draft, Order, Refusal, Source, Terms};
 
-use crate::{SignLater, Ticket};
+use crate::{Place, SignLater, Ticket};
 
 /// Where frames go. They have to leave in the order in which they come.
 type Emit<'a> = &'a mut dyn FnMut(&[u8]);
@@ -24,6 +24,7 @@ struct Signing {
 /// [`poll`](Publisher::poll) when there is nothing to send, [`finish`](Publisher::finish) at the end. As soon as the
 /// signer is free, everything that was sent in the meantime goes into the next checkpoint.
 pub struct Publisher {
+    place: Place,
     source: Source,
     signer: Arc<dyn SignLater>,
     window: usize,
@@ -42,20 +43,20 @@ impl Publisher {
     /// Open a stream. The author signs the opening, and the checkpoints as well unless the terms name another authority:
     /// that one has to be `signer` then. The result contains the first frame.
     pub fn open(
-        domain: &Domain,
+        place: Place,
         author: &dyn SignLater,
         signer: Arc<dyn SignLater>,
         terms: &Terms<'_>,
         answer: Option<Answer>,
     ) -> Result<(Self, Vec<u8>), Refusal> {
         if signer.authority() != terms.signer.unwrap_or(author.authority()) {
-            return Err(Refusal::WrongForm);
+            return Err(Refusal::OtherKey);
         }
-        let draft = Draft::new(domain, author.authority(), terms, answer)?;
-        let s = draft.statement();
-        let proof = author.submit(s.kind, s.content.to_vec()).wait()?;
-        let (source, frame) = draft.open(proof)?;
+        let draft = Draft::new(&place.world(), author.authority(), terms, answer)?;
+        let proof = author.submit(&draft.statement()).wait()?;
+        let (source, frame) = draft.open(&place.world(), proof)?;
         let publisher = Publisher {
+            place,
             source,
             signer,
             window: terms.window as usize,
@@ -84,8 +85,11 @@ impl Publisher {
 
     /// Send a message. With [`Refusal::CheckpointDue`], too many messages wait for a signature: see
     /// [`wait`](Publisher::wait).
+    ///
+    /// A signer that fails does not stop the messages as long as there is room. [`poll`](Publisher::poll) says that it
+    /// failed.
     pub fn send(&mut self, message: &[u8], emit: Emit<'_>) -> Result<(), Refusal> {
-        self.collect(false, emit)?;
+        self.collect(false, emit).or_else(|e| if self.source.room() == Some(0) { Err(e) } else { Ok(()) })?;
         if self.holds {
             self.source.add(message)?;
             self.held.push(message.to_vec());
@@ -135,8 +139,7 @@ impl Publisher {
     /// Ask for a signature for everything that waits.
     fn submit(&mut self, last: bool) -> Result<(), Refusal> {
         let batch = self.source.cut(last)?;
-        let s = batch.statement();
-        let proof = self.signer.submit(s.kind, s.content.to_vec());
+        let proof = self.signer.submit(&batch.statement());
         self.signing = Some(Signing { batch, proof, held: mem::take(&mut self.held) });
         self.since = None;
         Ok(())
@@ -163,17 +166,17 @@ impl Publisher {
             self.signing = Some(Signing { batch, proof, held });
             return Ok(());
         };
-        let signed = match result {
-            Ok(p) => p,
+        // A proof that no reader would accept is as good as none.
+        let frame = match result.and_then(|p| self.source.checkpoint(&self.place.world(), &batch, &p)) {
+            Ok(frame) => frame,
             Err(e) => {
                 // The batch stays as it is. Ask again, so that the stream goes on when the signer is back.
-                let s = batch.statement();
-                let proof = self.signer.submit(s.kind, s.content.to_vec());
+                let proof = self.signer.submit(&batch.statement());
                 self.signing = Some(Signing { batch, proof, held });
                 return Err(e);
             }
         };
-        emit(&self.source.checkpoint(&batch, &signed)?);
+        emit(&frame);
         for (i, m) in held.iter().enumerate() {
             self.frame.resize((m.len() + batch.overhead()).max(self.frame.len()), 0);
             let n = batch.data(batch.first() + i as u64, m, &mut self.frame)?;

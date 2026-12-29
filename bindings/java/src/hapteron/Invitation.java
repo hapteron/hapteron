@@ -15,14 +15,22 @@ public final class Invitation extends Handle {
 
     private record Made(MemorySegment pointer, byte[] content) {}
 
+    private static final Offer[] USUAL = {new Offer(Algorithm.AES_256_GCM, Algorithm.X_WING)}, NONE = {};
+
     private final byte[] frame;
 
     /**
-     * The best offer comes first. Without offers, there is no key. `me` may be null, but nobody encrypts for a reader that
-     * does not say who it is.
+     * An invitation counts until `until`, or for ten minutes if this is null: the clock of the source may be ahead. The best offer
+     * comes first. If none is named, it is AES-256-GCM with X-Wing. `me` may be null, but nobody encrypts for a reader that does
+     * not say who it is.
      */
     public Invitation(Place place, Signer me, Instant until, Offer... offers) {
-        this(place, me, make(place, me, until, offers));
+        this(place, me, make(place, me, until, offers.length == 0 ? USUAL : offers));
+    }
+
+    /** Ask for a stream without a key: nothing is encrypted, the stream is just a new one. */
+    public static Invitation withoutKey(Place place, Signer me, Instant until) {
+        return new Invitation(place, me, make(place, me, until, NONE));
     }
 
     private Invitation(Place place, Signer me, Made made) {
@@ -32,7 +40,8 @@ public final class Invitation extends Handle {
             (a, out) -> (int) Native.INVITATION_FRAME.invokeExact(pointer(), Native.view(a, proof), out), this);
     }
 
-    private static Made make(Place place, Signer me, Instant until, Offer... offers) {
+    private static Made make(Place place, Signer me, Instant until, Offer[] offers) {
+        long end = Native.seconds(until == null ? place.time().plusSeconds(600) : until);
         try (Arena a = Arena.ofConfined()) {
             MemorySegment pairs = a.allocate(8L * offers.length + 8, 4), h = a.allocate(ADDRESS), out = a.allocate(Native.BYTES);
             for (int i = 0; i < offers.length; i++) {
@@ -40,7 +49,7 @@ public final class Invitation extends Handle {
                 pairs.setAtIndex(JAVA_INT, 2L * i + 1, offers[i].agreement);
             }
             Native.check((int) Native.INVITATION_NEW.invokeExact(place.pointer(),
-                Native.view(a, me == null ? null : me.authority()), Native.seconds(until), pairs, (long) offers.length, h, out));
+                Native.view(a, me == null ? null : me.authority()), end, pairs, (long) offers.length, h, out));
             return new Made(h.get(ADDRESS, 0), Native.take(out));
         } catch (Throwable t) {
             throw Native.unexpected(t);

@@ -7,6 +7,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Reference;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -25,11 +26,11 @@ public interface Signer {
     default List<byte[]> proveAll(Place place, int kind, List<byte[]> contents) {
         if (contents.size() < 2) return contents.stream().map(c -> prove(place, kind, c)).toList();
         byte[] list = Native.call((a, out) -> (int) Native.LIST.invokeExact(
-            place.pointer(), (byte) kind, Native.views(a, contents), (long) contents.size(), out), place);
+            place.pointer(), Native.kind(kind), Native.views(a, contents), (long) contents.size(), out), place);
         byte[] proof = prove(place, Kind.LIST, list);
         try (Arena a = Arena.ofConfined()) {
             MemorySegment out = a.allocate(Native.BYTES, contents.size());
-            Native.check((int) Native.LIST_PROOFS.invokeExact(place.pointer(), (byte) kind, Native.views(a, contents),
+            Native.check((int) Native.LIST_PROOFS.invokeExact(place.pointer(), Native.kind(kind), Native.views(a, contents),
                 (long) contents.size(), Native.view(a, proof), out));
             return List.of(Native.takeAll(out, contents.size()));
         } catch (Throwable t) {
@@ -39,25 +40,41 @@ public interface Signer {
         }
     }
 
-    /** Give one's word to another authority, from one second to another, both included. */
-    default Grant grant(Place place, byte[] grantee, Instant since, Instant until) {
-        byte[] content = Native.call((a, out) -> (int) Native.GRANT.invokeExact(place.pointer(),
-            Native.view(a, authority()), Native.view(a, grantee), Native.seconds(since), Native.seconds(until), out), place);
-        return new Grant(authority(), grantee, since, until, prove(place, Kind.GRANT, content), content);
+    /**
+     * Let another authority sign for this one, from one second to another, both included. Let the grant begin some minutes ago,
+     * because clocks differ. The result is a byte string, to be stored and sent. {@link Grant#read} says what it contains.
+     */
+    default byte[] grant(Place place, byte[] grantee, Instant since, Instant until) {
+        long from = Native.seconds(since), to = Native.seconds(until);
+        return Native.signed(place, this, Kind.GRANT, (a, grant, content) -> (int) Native.GRANT.invokeExact(
+            place.pointer(), Native.view(a, authority()), Native.view(a, grantee), from, to, grant, content));
     }
 
     /**
-     * The evidence for {@link Place#revoke}. The kind and the content are those of the statement that began it: {@link
-     * Kind#GRANT} and {@link Grant#content}, or {@link Kind#OPEN} and {@link Source#content}.
+     * End a grant that this signer made, or a stream. `frame` is the grant, or the first frame of the stream. The result is for
+     * {@link Place#revoke}.
      */
-    default byte[] revocation(Place place, int kind, byte[] content) {
-        return prove(place, Kind.REVOKE, place.digest(kind, content));
+    default byte[] revocation(Place place, byte[] frame) {
+        return Native.signed(place, this, Kind.REVOKE, (a, revocation, request) -> (int) Native.REVOCATION.invokeExact(
+            place.pointer(), Native.view(a, authority()), Native.view(a, frame), revocation, request));
     }
 
-    /** The evidence for {@link Place#revokeAll}. */
+    /**
+     * End every grant and every stream that this signer made so far. The result is for {@link Place#revoke}.
+     *
+     * <p>Single messages that it signed go on to count: whoever does not want that has to stop trusting the author.
+     *
+     * <p>Give the result to the place of the author as well, and let that one have a store. Otherwise the author goes on to make
+     * grants and streams that all others refuse with {@link Refused#OLD_EPOCH}.
+     */
     default byte[] revocationOfAll(Place place) {
-        return prove(place, Kind.REVOKE_ALL, Native.call((a, out) -> (int) Native.REVOKE_ALL_CONTENT.invokeExact(
-            place.pointer(), Native.view(a, authority()), out), place));
+        return Native.signed(place, this, Kind.REVOKE_ALL, (a, revocation, request) ->
+            (int) Native.REVOCATION_OF_ALL.invokeExact(place.pointer(), Native.view(a, authority()), revocation, request));
+    }
+
+    /** Whose revocation this is. This does not check it. */
+    static byte[] revocationAuthor(byte[] revocation) {
+        return Native.call((a, out) -> (int) Native.REVOCATION_AUTHOR.invokeExact(Native.view(a, revocation), out));
     }
 
     /** The authority of a key that something else keeps. */
@@ -73,7 +90,7 @@ public interface Signer {
     /** The authority of at least `need` of these authorities. */
     static byte[] threshold(int need, byte[]... members) {
         return Native.call((a, out) -> (int) Native.THRESHOLD.invokeExact(
-            (byte) need, Native.views(a, List.of(members)), (long) members.length, out));
+            Native.whole(need), Native.views(a, List.of(members)), (long) members.length, out));
     }
 
     /** A member of a {@link Group} that does not take part. This is its authority. */
@@ -113,7 +130,7 @@ public interface Signer {
     default Signer limited(Place place, int only) {
         Signer inner = this;
         byte[] authority = Native.call((a, out) -> (int) Native.LIMITED.invokeExact(
-            place.pointer(), (byte) only, Native.view(a, inner.authority()), out), place);
+            place.pointer(), Native.kind(only), Native.view(a, inner.authority()), out), place);
         return new Signer() {
             @Override
             public byte[] authority() {
@@ -130,23 +147,28 @@ public interface Signer {
     }
 
     /**
-     * The same signer after it got a grant: it speaks for the grantor. If the grant is `recorded`, the proofs are short, but
-     * they convince only places that have recorded it.
+     * The proof of the grantee and the grant together are a proof of the grantor. If it is for places that have `recorded` the
+     * grant, the result is short, because it does not contain the grant.
      */
-    default Signer with(Grant grant, boolean recorded) {
+    static byte[] grantedProof(Place place, byte[] grant, byte[] proof, boolean recorded) {
+        return Native.call((a, out) -> (int) Native.GRANTED_PROOF.invokeExact(place.pointer(),
+            Native.view(a, grant), (byte) (recorded ? 1 : 0), Native.view(a, proof), out), place);
+    }
+
+    /** The same signer after it got a grant: it signs for the grantor. For `recorded`, see {@link #grantedProof}. */
+    default Signer with(byte[] grant, boolean recorded) {
         Signer inner = this;
+        Grant what = Grant.read(grant);
+        if (!Arrays.equals(what.grantee(), inner.authority())) throw new Refused(Refused.OTHER_KEY);
         return new Signer() {
             @Override
             public byte[] authority() {
-                return grant.grantor();
+                return what.grantor();
             }
 
             @Override
             public byte[] prove(Place place, int kind, byte[] content) {
-                byte[] proof = inner.prove(place, kind, content), evidence = recorded ? null : grant.evidence();
-                return Native.call((a, out) -> (int) Native.GRANTED_PROOF.invokeExact(place.pointer(),
-                    Native.view(a, grant.grantee()), Native.seconds(grant.since()), Native.seconds(grant.until()),
-                    Native.view(a, evidence), Native.view(a, proof), out), place);
+                return grantedProof(place, grant, inner.prove(place, kind, content), recorded);
             }
         };
     }

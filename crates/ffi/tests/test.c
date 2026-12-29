@@ -56,9 +56,65 @@ static void keys(const hpt_place *p) {
     CHECK(d.length == 32);
     hpt_release(d);
     hpt_key *none = NULL;
-    CHECK(hpt_key_new(12345, str("x"), &none) && hpt_key_new(HPT_ED25519, str("x"), &none) && !none);
-    CHECK(hpt_key_remote("/nowhere", "x", &none) == 1001 && !none);
-    CHECK(hpt_key_prove(p, NULL, HPT_MESSAGE, NOTHING, &d) == 1002);
+    REFUSED(hpt_key_new(12345, str("x"), &none), "unknown algorithm");
+    REFUSED(hpt_key_new(HPT_ED25519, str("x"), &none), "not a key for this algorithm");
+    CHECK(hpt_key_remote("/nowhere", "x", 0, &none) == HPT_R_FILE && hpt_key_open("/nowhere", &none) == HPT_R_FILE);
+    REFUSED(hpt_key_read(str("x"), &none), "malformed bytes");
+    REFUSED(hpt_key_read(str("ed25519 01"), &none), "not a key for this algorithm");
+    CHECK(!none && hpt_key_prove(p, NULL, HPT_MESSAGE, NOTHING, &d) == HPT_R_ARGUMENT);
+    FINE(hpt_key_read(str("# comment\n\ned25519 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"), &none));
+    d = authority(none);
+    CHECK(d.length == 5 + 32);
+    hpt_release(d); hpt_key_free(none);
+}
+
+/* A content in pieces, and who signed it */
+static void pieces(const hpt_place *p) {
+    hpt_digester *digester = NULL;
+    hpt_bytes digest, whole, proof, signers;
+    uint64_t until = 0;
+    FINE(hpt_digester_new(p, HPT_MESSAGE, &digester));
+    FINE(hpt_digester_add(digester, str("hel")));
+    FINE(hpt_digester_add(digester, NOTHING));
+    FINE(hpt_digester_add(digester, str("lo")));
+    FINE(hpt_digester_finish(digester, &digest));
+    FINE(hpt_digest(p, HPT_MESSAGE, str("hello"), &whole));
+    CHECK(same(digest, whole));
+    hpt_key *k = make(HPT_ML_DSA_44), *shared = make(HPT_ED25519);
+    hpt_bytes a = authority(k);
+    CHECK(hpt_key_prove_digest(k, str("not a digest"), &proof) == HPT_R_ARGUMENT);
+    FINE(hpt_key_prove_digest(k, view(digest), &proof));
+    FINE(hpt_verify(p, view(a), HPT_MESSAGE, str("hello"), view(proof)));
+    FINE(hpt_verify_digest(p, view(a), view(digest), view(proof), &signers, &until));
+    CHECK(until == UINT64_MAX && signers.length == 3 + a.length && !memcmp(signers.data + 3, a.data, a.length));
+    CHECK(((size_t)signers.data[1] << 8 | signers.data[2]) == a.length && !signers.data[0]);
+    FINE(hpt_verify_digest(p, view(a), view(digest), view(proof), NULL, NULL));
+    proof.data[9] ^= 1;
+    REFUSED(hpt_verify_digest(p, view(a), view(digest), view(proof), NULL, NULL), "invalid signature");
+    FINE(hpt_key_shared(p, shared, 9, &shared));
+    CHECK(hpt_key_prove_digest(shared, view(digest), &proof) == HPT_R_ARGUMENT);
+    hpt_place *elsewhere = NULL;
+    FINE(hpt_place_new(str("elsewhere"), HPT_SHA_256, NULL, &elsewhere));
+    REFUSED(hpt_key_prove(elsewhere, shared, HPT_MESSAGE, NOTHING, &proof), "the signer works for another place");
+    FINE(hpt_digester_new(p, HPT_MESSAGE, &digester));
+    hpt_digester_free(digester); hpt_place_free(elsewhere); hpt_key_free(k); hpt_key_free(shared);
+    hpt_release(a); hpt_release(digest); hpt_release(whole); hpt_release(proof); hpt_release(signers);
+}
+
+/* What a frame is */
+static hpt_header head(hpt_view bytes) { hpt_header h; FINE(hpt_frame(bytes, &h)); return h; }
+
+static void headers(void) {
+    hpt_header h;
+    hpt_view begin = {(const uint8_t *)"\0\0\0\x20\1\1\0\4stream..\0\0\0\0\0\0\1\2", 24};
+    h = head(begin);
+    CHECK(h.length == 32 && h.type == HPT_FRAME_CHECKPOINT && h.last && h.position == 258 && !memcmp(h.stream, "stream..", 8));
+    begin.length = 8;
+    h = head(begin);
+    CHECK(h.length == 32 && h.type == HPT_FRAME_CHECKPOINT && !h.position && !h.stream[0]);
+    begin.length = 7;
+    CHECK(!head(begin).length && !head(NOTHING).length);
+    REFUSED(hpt_frame(str("something else"), &h), "malformed bytes");
 }
 
 static void many(const hpt_place *p) {
@@ -90,7 +146,7 @@ static void many(const hpt_place *p) {
 
 static void combined(hpt_place *p) {
     hpt_key *k[2] = {make(HPT_ML_DSA_65), make(HPT_ED25519)};
-    hpt_bytes a[2] = {authority(k[0]), authority(k[1])}, both, any, id, parts[2], proof, limited, content, evidence;
+    hpt_bytes a[2] = {authority(k[0]), authority(k[1])}, both, any, id, parts[2], proof, limited, content, evidence, request;
     hpt_view members[2] = {view(a[0]), view(a[1])}, shown[2];
     FINE(hpt_threshold(2, members, 2, &both));
     FINE(hpt_threshold(1, members, 2, &any));
@@ -111,55 +167,91 @@ static void combined(hpt_place *p) {
     FINE(hpt_verify(p, view(limited), HPT_MESSAGE, str("x"), view(proof)));
     REFUSED(hpt_verify(p, view(limited), HPT_CHECKPOINT, str("x"), view(proof)), "outside a restriction");
 
-    /* the first key gives its word to the second one, but only for messages */
-    hpt_bytes granted;
-    FINE(hpt_grant(p, view(a[0]), view(limited), 50, 150, &content));
-    evidence = prove(p, k[0], HPT_GRANT, view(content));
-    FINE(hpt_granted_proof(p, view(limited), 50, 150, view(evidence), view(proof), &granted));
+    /* the first key lets the second one sign for it, but only messages */
+    hpt_bytes granted, grant, other, who[2];
+    uint64_t times[3];
+    FINE(hpt_grant(p, view(a[0]), view(limited), 50, 150, &content, &request));
+    evidence = prove(p, k[0], HPT_GRANT, view(request));
+    REFUSED(hpt_check_grant(p, view(content)), "malformed bytes");
+    FINE(hpt_signed(view(content), view(evidence), &grant));
+    CHECK(head(view(grant)).type == HPT_FRAME_GRANT && head(view(grant)).length == grant.length);
+    FINE(hpt_check_grant(p, view(grant)));
+    FINE(hpt_grant_read(view(grant), &who[0], &who[1], &times[0], &times[1], &times[2]));
+    CHECK(same(who[0], a[0]) && same(who[1], limited) && times[0] == 50 && times[1] == 150 && times[2] == 0);
+    FINE(hpt_grant_read(view(grant), NULL, NULL, NULL, NULL, NULL));
+    FINE(hpt_granted_proof(p, view(grant), 0, view(proof), &granted));
     FINE(hpt_verify(p, view(a[0]), HPT_MESSAGE, str("x"), view(granted)));
     REFUSED(hpt_verify(p, view(a[0]), HPT_CHECKPOINT, str("x"), view(granted)), "outside a restriction");
-    hpt_place_set_time(p, 151);
+    CHECK(hpt_place_set_time(p, UINT64_MAX) == HPT_R_ARGUMENT && hpt_place_time(p) == 100);
+    FINE(hpt_place_set_time(p, 151));
     REFUSED(hpt_verify(p, view(a[0]), HPT_MESSAGE, str("x"), view(granted)), "too early or too late");
-    hpt_place_set_time(p, 100);
+    REFUSED(hpt_check_grant(p, view(grant)), "too early or too late");
+    REFUSED(hpt_grant(p, view(a[0]), view(limited), 50, 150, &other, &id), "too early or too late");
+    CHECK(hpt_grant(p, view(a[0]), view(limited), 50, UINT64_MAX, &other, &id) == HPT_R_ARGUMENT);
+    FINE(hpt_place_set_time(p, 100));
     size_t length = granted.length;
     hpt_release(granted);
-    FINE(hpt_granted_proof(p, view(limited), 50, 150, NOTHING, view(proof), &granted));
+    FINE(hpt_granted_proof(p, view(grant), 1, view(proof), &granted));
     CHECK(granted.length < length / 10);
-    CHECK(hpt_verify(p, view(a[0]), HPT_MESSAGE, str("x"), view(granted)) != 0);
-    CHECK(hpt_record(p, view(a[0]), view(limited), 50, 151, view(evidence)) != 0);
-    FINE(hpt_record(p, view(a[0]), view(limited), 50, 150, view(evidence)));
+    REFUSED(hpt_verify(p, view(a[0]), HPT_MESSAGE, str("x"), view(granted)), "not recorded");
+    FINE(hpt_record(p, view(grant)));
     FINE(hpt_verify(p, view(a[0]), HPT_MESSAGE, str("x"), view(granted)));
+    hpt_release(content); hpt_release(request); hpt_release(evidence);
 
-    /* and takes it back */
-    hpt_bytes digest, request;
-    FINE(hpt_digest(p, HPT_GRANT, view(content), &digest));
-    request = prove(p, k[1], HPT_REVOKE, view(digest));
-    CHECK(hpt_revoke(p, view(a[0]), HPT_GRANT, view(content), view(request)) != 0);
-    CHECK(hpt_revoke(p, view(a[1]), HPT_GRANT, view(content), view(request)) != 0);
-    hpt_release(request);
-    request = prove(p, k[0], HPT_REVOKE, view(digest));
-    FINE(hpt_revoke(p, view(a[0]), HPT_GRANT, view(content), view(request)));
+    /* and ends that */
+    REFUSED(hpt_revocation(p, view(a[1]), view(grant), &content, &request), "opened by somebody else");
+    FINE(hpt_revocation(p, view(a[0]), view(grant), &content, &request));
+    evidence = prove(p, k[1], HPT_REVOKE, view(request));
+    FINE(hpt_signed(view(content), view(evidence), &other));
+    REFUSED(hpt_revoke(p, view(other)), "invalid signature");
+    hpt_release(evidence); hpt_release(other);
+    evidence = prove(p, k[0], HPT_REVOKE, view(request));
+    FINE(hpt_signed(view(content), view(evidence), &other));
+    CHECK(head(view(other)).type == HPT_FRAME_REVOCATION);
+    hpt_bytes author;
+    FINE(hpt_revocation_author(view(other), &author));
+    CHECK(author.length == a[0].length && memcmp(author.data, a[0].data, author.length) == 0);
+    hpt_release(author);
+    REFUSED(hpt_revocation_author(view(grant), &author), "malformed bytes");
+    FINE(hpt_revoke(p, view(other)));
+    FINE(hpt_revoke(p, view(other)));
     REFUSED(hpt_verify(p, view(a[0]), HPT_MESSAGE, str("x"), view(granted)), "revoked");
-    hpt_release(request); hpt_release(granted); hpt_release(evidence); hpt_release(content);
+    hpt_release(content); hpt_release(request); hpt_release(evidence); hpt_release(other); hpt_release(granted);
+    hpt_release(grant);
 
     /* everything at once */
-    FINE(hpt_grant(p, view(a[1]), view(a[0]), 50, 150, &content));
-    evidence = prove(p, k[1], HPT_GRANT, view(content));
-    FINE(hpt_granted_proof(p, view(a[0]), 50, 150, view(evidence), view(parts[0]), &granted));
+    FINE(hpt_grant(p, view(a[1]), view(a[0]), 50, 150, &content, &request));
+    evidence = prove(p, k[1], HPT_GRANT, view(request));
+    FINE(hpt_signed(view(content), view(evidence), &grant));
+    FINE(hpt_granted_proof(p, view(grant), 0, view(parts[0]), &granted));
     FINE(hpt_verify(p, view(a[1]), HPT_MESSAGE, str("x"), view(granted)));
-    hpt_release(content);
-    FINE(hpt_revoke_all_content(p, view(a[1]), &content));
-    request = prove(p, k[1], HPT_REVOKE_ALL, view(content));
-    FINE(hpt_revoke_all(p, view(a[1]), view(request)));
-    CHECK(hpt_revoke_all(p, view(a[1]), view(request)) != 0);
-    CHECK(hpt_verify(p, view(a[1]), HPT_MESSAGE, str("x"), view(granted)) != 0);
+    hpt_release(content); hpt_release(request); hpt_release(evidence);
+    FINE(hpt_revocation_of_all(p, view(a[1]), &content, &request));
+    evidence = prove(p, k[1], HPT_REVOKE_ALL, view(request));
+    FINE(hpt_signed(view(content), view(evidence), &other));
+    FINE(hpt_revoke(p, view(other)));
+    FINE(hpt_revoke(p, view(other)));
+    REFUSED(hpt_verify(p, view(a[1]), HPT_MESSAGE, str("x"), view(granted)),
+            "the author has ended all grants and streams of this epoch");
     FINE(hpt_verify(p, view(a[1]), HPT_MESSAGE, str("x"), view(parts[1])));
 
     FINE(hpt_id(p, view(both), &id));
     CHECK(id.length == 32);
     hpt_release(id); hpt_release(both); hpt_release(any); hpt_release(proof); hpt_release(limited);
-    hpt_release(content); hpt_release(evidence); hpt_release(granted); hpt_release(request); hpt_release(digest);
+    hpt_release(content); hpt_release(evidence); hpt_release(granted); hpt_release(request); hpt_release(other);
+    hpt_release(grant); hpt_release(who[0]); hpt_release(who[1]);
     for (int i = 0; i < 2; i++) { hpt_release(a[i]); hpt_release(parts[i]); hpt_key_free(k[i]); }
+}
+
+/* A message that is refused stays as it is, although it is in the same buffer as the frame. So it can be sent later. */
+static void refuses_message(hpt_source *source, int32_t why) {
+    uint8_t out[200], before[200];
+    size_t n = 7;
+    for (size_t i = 0; i < sizeof out; i++) out[i] = (uint8_t)i;
+    memcpy(before, out, sizeof out);
+    hpt_view inside = {out + 3, 20};
+    CHECK(hpt_source_data(source, inside, out, sizeof out, &n) == why);
+    CHECK(n == 7 && !memcmp(out, before, sizeof out));
 }
 
 /* One stream with 100 messages. seal 0: for everybody. damage: a message is changed on the way. Without a key, a stream in
@@ -195,12 +287,18 @@ static void stream(hpt_place *p, uint8_t order, int32_t seal, uint32_t window, i
     FINE(hpt_id(p, view(a), &id));
     expect.author_id = view(id);
     FINE(hpt_reader_new(p, &expect, view(first), &reader));
-    hpt_bytes about[3], digest;
-    FINE(hpt_reader_about(reader, &about[0], &about[1], &about[2]));
+    hpt_bytes about[5], digest;
+    uint64_t until[2];
+    uint8_t encrypted[2];
+    FINE(hpt_reader_about(reader, &about[0], &about[1], &about[2], &about[3], &until[0], &encrypted[0]));
+    FINE(hpt_source_about(source, &about[4], &until[1], &encrypted[1]));
     FINE(hpt_digest(p, HPT_OPEN, view(opening), &digest));
     CHECK(same(about[0], a) && same(about[1], digest) && about[2].length == 4 && !memcmp(about[2].data, "test", 4));
-    FINE(hpt_reader_about(reader, NULL, NULL, NULL));
-    for (int i = 0; i < 3; i++) hpt_release(about[i]);
+    CHECK(about[3].length == 3 + a.length && same(about[4], digest) && until[0] == 200 && until[1] == 200);
+    CHECK(encrypted[0] == encrypted[1] && encrypted[0] == (seal == HPT_AES_256_GCM || seal == HPT_CHACHA20_POLY1305));
+    FINE(hpt_reader_about(reader, NULL, NULL, NULL, NULL, NULL, NULL));
+    FINE(hpt_source_about(source, NULL, NULL, NULL));
+    for (int i = 0; i < 5; i++) hpt_release(about[i]);
 
     int apart = order == HPT_ANY && seal == 0;
     size_t n = 0;
@@ -216,7 +314,9 @@ static void stream(hpt_place *p, uint8_t order, int32_t seal, uint32_t window, i
         uint8_t out[200];
         CHECK(hpt_source_overhead(source) + strlen(text) <= sizeof out);
         REFUSED(hpt_source_data(source, str(text), out, 9, &n), "the buffer is too small");
-        FINE(hpt_source_data(source, str(text), out, sizeof out, &n));
+        hpt_view inside = {out + i % 40, strlen(text)}; /* the message may be anywhere in the same buffer */
+        memcpy(out + i % 40, text, strlen(text));
+        FINE(hpt_source_data(source, inside, out, sizeof out, &n));
         CHECK(n == strlen(text) + hpt_source_overhead(source));
         if (seal || (damage && i == 50)) {
             uint8_t copy[200];
@@ -231,6 +331,7 @@ static void stream(hpt_place *p, uint8_t order, int32_t seal, uint32_t window, i
         CHECK(hpt_reader_take(reader, out, n, &e) != 0);
     }
     if (window) {
+        refuses_message(source, apart ? HPT_R_NOT_THIS_KIND : HPT_R_CHECKPOINT_DUE);
         REFUSED(hpt_source_checkpoint(source, NOTHING, &f), "nothing to sign");
         FINE(hpt_source_cut(source, !apart, &content));
         REFUSED(hpt_source_cut(source, 0, &f), "too much is waiting already");
@@ -238,17 +339,22 @@ static void stream(hpt_place *p, uint8_t order, int32_t seal, uint32_t window, i
         REFUSED(hpt_source_put_back(source), "nothing to sign");
         hpt_release(content);
         FINE(hpt_source_cut(source, !apart, &content));
+        proof = prove(p, me, HPT_CHECKPOINT, view(content));
+        REFUSED(hpt_source_checkpoint(source, view(proof), &f), "invalid signature");
+        hpt_release(proof);
         proof = prove(p, author, HPT_CHECKPOINT, view(content));
         FINE(hpt_source_checkpoint(source, view(proof), &f));
         hpt_release(content); hpt_release(proof);
+        CHECK(head(view(f)).last == !apart && !memcmp(head(view(f)).stream, digest.data, 8));
         if (damage) {
             REFUSED(hpt_reader_take(reader, f.data, f.length, &e), "the checkpoint does not match what was read");
         } else {
             FINE(hpt_reader_take(reader, f.data, f.length, &e));
             CHECK(e.kind == HPT_EVENT_CHECKPOINT && hpt_reader_proven(reader) == 0);
         }
+        CHECK(!hpt_reader_ended(reader));
         FINE(hpt_reader_settle(reader));
-        CHECK(hpt_reader_proven(reader) == (damage || apart ? 0u : 100u));
+        CHECK(hpt_reader_proven(reader) == (damage || apart ? 0u : 100u) && hpt_reader_ended(reader) == !(damage || apart));
         hpt_release(f);
         for (int i = 0; i < 100 && apart; i++) FINE(hpt_source_next(source, &frames[i]));
         FINE(hpt_source_next(source, &f));
@@ -266,21 +372,27 @@ static void stream(hpt_place *p, uint8_t order, int32_t seal, uint32_t window, i
             CHECK(position == 17 && same(same_stream, digest) && label.length == 4);
             hpt_release(same_stream); hpt_release(label);
             CHECK(hpt_check_evidence(p, view(a), str("message 18"), view(evidence), &position, NULL, NULL) != 0);
-            proof = prove(p, author, HPT_REVOKE, view(digest));
-            FINE(hpt_revoke(p, view(a), HPT_OPEN, view(opening), view(proof)));
+            hpt_bytes revocation, request, done;
+            FINE(hpt_revocation(p, view(a), view(first), &revocation, &request));
+            CHECK(same(request, digest));
+            proof = prove(p, author, HPT_REVOKE, view(request));
+            FINE(hpt_signed(view(revocation), view(proof), &done));
+            FINE(hpt_revoke(p, view(done)));
             REFUSED(hpt_check_evidence(p, view(a), str("message 17"), view(evidence), &position, NULL, NULL),
                     "revoked");
-            hpt_release(proof); hpt_release(evidence);
+            hpt_release(proof); hpt_release(evidence); hpt_release(revocation); hpt_release(request); hpt_release(done);
         }
         for (int i = 0; i < 100 && apart; i++) hpt_release(frames[i]);
     } else {
         FINE(hpt_source_end(source, &f));
+        refuses_message(source, HPT_R_ENDED);
         FINE(hpt_reader_take(reader, f.data, f.length, &e));
-        CHECK(e.kind == HPT_EVENT_END);
+        CHECK(e.kind == HPT_EVENT_END && hpt_reader_ended(reader));
+        REFUSED(hpt_source_cut(source, 0, &content), "not possible with this kind of stream");
         hpt_release(f);
-        hpt_place_set_time(p, 201);
+        FINE(hpt_place_set_time(p, 201));
         REFUSED(hpt_accept(p, view(asked), &answer, NULL), "too early or too late");
-        hpt_place_set_time(p, 100);
+        FINE(hpt_place_set_time(p, 100));
     }
     hpt_release(a); hpt_release(m); hpt_release(asked); hpt_release(who); hpt_release(first); hpt_release(opening);
     hpt_release(digest); hpt_release(id);
@@ -342,8 +454,10 @@ int main(void) {
     CHECK(hpt_version() == HPT_VERSION);
     hpt_place *p = NULL;
     FINE(hpt_place_new(str("test"), HPT_SHA_256, NULL, &p));
-    hpt_place_set_time(p, 100);
+    FINE(hpt_place_set_time(p, 100));
     keys(p);
+    pieces(p);
+    headers();
     many(p);
     combined(p);
     stream(p, HPT_EVERY, 0, 100, 0);

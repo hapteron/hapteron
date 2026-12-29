@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use crate::{
-    Answer, Digest, Domain, Kind, Opening, Order, Refusal, Sealing, Signer, Statement, Tree,
+    Answer, Digest, Domain, Kind, Opening, Order, Refusal, Sealing, Signer, Statement, Tree, World,
     bytes::put_sized,
     evidence,
     frame::{self, BEFORE, END, HEAD, Header, Opened, Type, WAY},
@@ -28,8 +28,6 @@ pub struct Terms<'a> {
     pub since: u64,
     /// The last one.
     pub until: u64,
-    /// The current epoch of the author.
-    pub epoch: u64,
     /// Random, and new for every stream.
     pub nonce: [u8; 32],
     /// Send the author's authority along, for readers that know only its hash.
@@ -41,16 +39,14 @@ impl Terms<'_> {
     ///
     /// Change what does not fit: `Terms { window: 50, ..Terms::until(until, nonce) }`.
     pub fn until(until: u64, nonce: [u8; 32]) -> Self {
-        let (order, window, epoch) = (Order::Every, 1000, 0);
         Terms {
-            order,
-            window,
+            order: Order::Every,
+            window: 1000,
             audience: None,
             label: b"",
             signer: None,
             since: 0,
             until,
-            epoch,
             nonce,
             introduce: false,
         }
@@ -81,8 +77,10 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// The author has to sign the [`statement`](Draft::statement).
-    pub fn new(domain: &Domain, author: &[u8], terms: &Terms<'_>, answer: Option<Answer>) -> Result<Self, Refusal> {
+    /// The author has to sign the [`statement`](Draft::statement). Its epoch comes from the memory of the world, so its
+    /// own revocations have to be there.
+    pub fn new(world: &World<'_>, author: &[u8], terms: &Terms<'_>, answer: Option<Answer>) -> Result<Self, Refusal> {
+        let domain = world.domain;
         let (id, audience) = (domain.id(author), terms.audience.map(|a| domain.id(a)));
         let (invitation, reader, sealing, keys) = match answer {
             Some(a) => (Some(a.invitation), a.reader.or(audience), a.sealing, a.keys),
@@ -90,7 +88,7 @@ impl Draft {
         };
         let opening = Opening {
             author: &id,
-            epoch: terms.epoch,
+            epoch: world.memory.epoch(&id),
             nonce: &terms.nonce,
             order: terms.order,
             window: terms.window,
@@ -103,6 +101,9 @@ impl Draft {
             sealing: &sealing,
         };
         opening.sane()?;
+        if opening.until < world.now.max(opening.since) {
+            return Err(Refusal::NotNow); // it would never count
+        }
         let fields = opening.write()?;
         let stream = domain.statement(Kind::Open, &fields).digest;
         let opened = Opened { domain: domain.clone(), author: author.to_vec(), fields, proof: Vec::new(), stream };
@@ -114,19 +115,23 @@ impl Draft {
         Statement { kind: Kind::Open, content: &self.opened.fields, digest: self.opened.stream }
     }
 
-    /// The stream, and the first frame to send.
-    pub fn open(self, proof: Vec<u8>) -> Result<(Source, Vec<u8>), Refusal> {
+    /// The stream, and the first frame to send. This refuses a proof that no reader would accept.
+    pub fn open(self, world: &World<'_>, proof: Vec<u8>) -> Result<(Source, Vec<u8>), Refusal> {
         let mut opened = self.opened;
+        let begin = World { now: world.now.max(opened.opening().since), ..*world };
+        begin.in_force(&opened.opening(), &opened.stream)?;
+        let signers = begin.signers(&opened.author, &opened.stream, &proof)?;
         let mut f = alloc::vec![0; HEAD];
         put_sized(&mut f, &opened.fields)?;
         put_sized(&mut f, if self.introduce { &opened.author } else { &[] })?;
         f.extend_from_slice(&proof);
         opened.proof = proof;
         let frame = frame::finish(f, Type::Open, 0)?;
-        let (order, window) = (opened.opening().order, opened.opening().window);
+        let opening = opened.opening();
         let source = Source {
-            order,
-            window: window as usize,
+            order: opening.order,
+            window: opening.window as usize,
+            until: opening.until.min(signers.until),
             keys: self.keys.map(|k| Keys::new(k, &opened.stream)),
             next: 0,
             announced: 0,
@@ -148,6 +153,7 @@ pub struct Source {
     opened: Arc<Opened>,
     order: Order,
     window: usize,
+    until: u64,
     keys: Option<Keys>,
     next: u64,
     /// Messages below this position are covered by checkpoints that were sent, not just cut.
@@ -162,14 +168,14 @@ pub struct Source {
 impl Source {
     /// Open a stream with a signer that is at hand.
     pub fn open(
-        domain: &Domain,
+        world: &World<'_>,
         author: &dyn Signer,
         terms: &Terms<'_>,
         answer: Option<Answer>,
     ) -> Result<(Source, Vec<u8>), Refusal> {
-        let draft = Draft::new(domain, author.authority(), terms, answer)?;
+        let draft = Draft::new(world, author.authority(), terms, answer)?;
         let proof = author.prove(&draft.statement())?;
-        draft.open(proof)
+        draft.open(world, proof)
     }
 
     /// What the stream is known by.
@@ -177,9 +183,20 @@ impl Source {
         &self.opened.stream
     }
 
-    /// The statement that the author signed. Its content is needed to revoke the stream.
+    /// The statement that the author signed.
     pub fn statement(&self) -> Statement<'_> {
         Statement { kind: Kind::Open, content: &self.opened.fields, digest: self.opened.stream }
+    }
+
+    /// The last second in which the stream counts. If a grant was used to open it, this is not after the end of the
+    /// grant.
+    pub fn until(&self) -> u64 {
+        self.until
+    }
+
+    /// Whether messages are encrypted.
+    pub fn conceals(&self) -> bool {
+        self.keys.as_ref().is_some_and(|k| k.conceals)
     }
 
     /// How many messages were sent.
@@ -218,19 +235,31 @@ impl Source {
     /// The same without copying: `frame` has exactly the length of the frame, and the message is already in it, after
     /// [`BEFORE`] bytes. The rest is filled in.
     pub fn data_in_place(&mut self, frame: &mut [u8]) -> Result<(), Refusal> {
+        self.takes(frame.len().checked_sub(self.overhead()).ok_or(Refusal::NoSpace)?)?;
+        self.write(frame, 0)
+    }
+
+    /// Whether a message of this length can be sent now, and if not, why. This does not change anything.
+    pub fn takes(&self, length: usize) -> Result<(), Refusal> {
         if self.order == Order::Any && self.keys.is_none() {
-            return Err(Refusal::WrongForm); // see `add`
+            return Err(Refusal::NotThisKind); // see `add`
+        }
+        if self.ended {
+            return Err(Refusal::Ended);
         }
         if self.room() == Some(0) {
             return Err(Refusal::CheckpointDue);
         }
-        self.write(frame, 0)
+        u32::try_from(length.saturating_add(self.overhead())).map_or(Err(Refusal::TooLong), |_| Ok(()))
     }
 
     /// Tell a reader with a key that nothing follows. A stream with checkpoints ends with the last one of them instead.
     pub fn end(&mut self, out: &mut [u8]) -> Result<usize, Refusal> {
         if self.keys.is_none() || self.window > 0 {
-            return Err(Refusal::WrongForm);
+            return Err(Refusal::NotThisKind);
+        }
+        if self.ended {
+            return Err(Refusal::Ended);
         }
         let n = self.overhead();
         self.write(out.get_mut(..n).ok_or(Refusal::NoSpace)?, END)?;
@@ -239,12 +268,6 @@ impl Source {
     }
 
     fn write(&mut self, frame: &mut [u8], flags: u8) -> Result<(), Refusal> {
-        if self.ended {
-            return Err(Refusal::Ended);
-        }
-        if frame.len() < self.overhead() {
-            return Err(Refusal::NoSpace);
-        }
         Header::write(Type::Data, flags, frame.len(), frame)?;
         frame[HEAD..HEAD + 8].copy_from_slice(&self.opened.stream[..8]);
         frame[HEAD + 8..BEFORE].copy_from_slice(&self.next.to_be_bytes());
@@ -266,7 +289,7 @@ impl Source {
     /// checkpoint, so it is only counted here, and sent with [`Batch::data`] later. The result is its position.
     pub fn add(&mut self, message: &[u8]) -> Result<u64, Refusal> {
         if self.order == Order::Every || self.keys.is_some() {
-            return Err(Refusal::WrongForm); // see `data`
+            return Err(Refusal::NotThisKind); // see `data`
         }
         if self.ended {
             return Err(Refusal::Ended);
@@ -286,7 +309,7 @@ impl Source {
     /// signed.
     pub fn cut(&mut self, last: bool) -> Result<Batch, Refusal> {
         if self.window == 0 {
-            return Err(Refusal::WrongForm);
+            return Err(Refusal::NotThisKind);
         }
         if self.ended {
             return Err(Refusal::Ended);
@@ -327,17 +350,23 @@ impl Source {
 
     /// The frame for a batch that was signed. Send it after the messages that it covers. If all messages arrive in order,
     /// so do the checkpoints, and only now there is room for new messages.
-    pub fn checkpoint(&mut self, batch: &Batch, proof: &[u8]) -> Result<Vec<u8>, Refusal> {
+    ///
+    /// This refuses a proof that no reader would accept. Then the batch can be signed again, or be
+    /// [put back](Source::put_back).
+    pub fn checkpoint(&mut self, world: &World<'_>, batch: &Batch, proof: &[u8]) -> Result<Vec<u8>, Refusal> {
         if batch.opened.stream != self.opened.stream {
             return Err(Refusal::OtherStream);
         }
-        if self.order == Order::Every {
-            if batch.first != self.announced {
-                return Err(Refusal::OutOfOrder);
-            }
+        let every = self.order == Order::Every;
+        if every && batch.first != self.announced {
+            return Err(Refusal::OutOfOrder);
+        }
+        world.verify(self.opened.opening().signer(&self.opened.author), &batch.digest, proof)?;
+        let frame = batch.frame(proof)?;
+        if every {
             self.announced += batch.count as u64;
         }
-        batch.frame(proof)
+        Ok(frame)
     }
 }
 
@@ -421,7 +450,7 @@ impl Batch {
     }
 
     fn tree(&self) -> Result<&Tree, Refusal> {
-        self.tree.as_ref().ok_or(Refusal::WrongForm)
+        self.tree.as_ref().ok_or(Refusal::NotThisKind)
     }
 
     /// The most bytes that a frame from [`data`](Batch::data) has besides the message.

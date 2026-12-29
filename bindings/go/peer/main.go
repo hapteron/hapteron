@@ -66,11 +66,11 @@ func write(place *hapteron.Place, anyOrder bool, seal hapteron.Algorithm, window
 
 func read(place *hapteron.Place, anyOrder bool, seal hapteron.Algorithm, window uint32) {
 	me := must(hapteron.GenerateKey(hapteron.Ed25519))
-	var offers []hapteron.Offer
+	invitation := must(hapteron.NewInvitationWithoutKey(place, me, time.Time{}))
 	if seal != 0 {
-		offers = []hapteron.Offer{{Seal: seal, Agreement: hapteron.XWing}}
+		offer := hapteron.Offer{Seal: seal, Agreement: hapteron.XWing}
+		invitation = must(hapteron.NewInvitation(place, me, time.Time{}, offer))
 	}
-	invitation := must(hapteron.NewInvitation(place, me, time.Now().Add(time.Minute), offers...))
 	say(invitation.Frame)
 	expect := hapteron.Expect{Author: hear(), Me: me.Authority(), Invitation: invitation, Window: window, Keep: 10}
 	reader := must(hapteron.Read(place, expect, hear()))
